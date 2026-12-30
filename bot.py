@@ -102,11 +102,11 @@ async def cmd_load_cases(message: types.Message):
 
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
-        await message.answer("ℹ️ *Usage:* `/load <year or topic>`\n*Examples:*\n• `/load 1998`\n• `/load 1920s Chicago Mafia`\n• `/load Victorian London 1888`", parse_mode="Markdown")
+        await message.answer("ℹ️ *Usage:* `/load <year or topic>`\n*Examples:*\n• `/load 2000`\n• `/load 1998`\n• `/load Victorian London 1888`", parse_mode="Markdown")
         return
 
     query = parts[1].strip()
-    status_msg = await message.answer(f"🔍 *Querying historical archives for:* `{query}`...\n_Generating deep cases with Gemini (20-30s)..._", parse_mode="Markdown")
+    status_msg = await message.answer(f"🔍 *Connecting to historical archives for:* `{query}`...\n_Generating deep case dossiers (approx 15-20s)..._", parse_mode="Markdown")
 
     count = 0
     total_to_generate = 2
@@ -115,7 +115,7 @@ async def cmd_load_cases(message: types.Message):
         await status_msg.edit_text(f"⏳ *[Case {i}/{total_to_generate}]* Reconstructing real crime scene, timeline & coroner reports for: `{query}`...", parse_mode="Markdown")
         dossier = await ai.generate_deep_case("true_crime", "real_life", "en", query)
         
-        if dossier and "locations" in dossier and "suspects" in dossier:
+        if dossier and isinstance(dossier, dict) and "locations" in dossier and "suspects" in dossier:
             case_id = f"real_{uuid.uuid4().hex[:8]}"
             dossier["_id"] = case_id
             dossier["mode"] = "real_life"
@@ -127,7 +127,7 @@ async def cmd_load_cases(message: types.Message):
             count += 1
             await message.answer(f"✅ *Added Case No.{count}:* _{dossier.get('title')}_\n📅 *Date:* {dossier.get('incident_date')}\n🏛️ *Location:* {dossier.get('locations')[0]['name']}", parse_mode="Markdown")
         else:
-            await message.answer(f"⚠️ Failed to parse deep archive for case {i}. Skipping...")
+            await message.answer(f"⚠️ Could not parse case {i}. Skipping...")
 
     await status_msg.edit_text(f"🎉 *Batch Complete!* Successfully verified and added `{count}` real cases to MongoDB for query: `{query}`.", parse_mode="Markdown")
 
@@ -253,7 +253,7 @@ async def start_case(call: types.CallbackQuery):
     try:
         dossier = db.get_unplayed_case(call.from_user.id, mode, theme)
         
-        if not dossier:
+        if not dossier or not isinstance(dossier, dict):
             dossier = await ai.generate_deep_case(theme, mode, lang)
             case_id = str(uuid.uuid4())[:8]
             dossier["_id"] = case_id
@@ -480,7 +480,6 @@ async def show_notebook(event: types.CallbackQuery | types.Message):
         f"🧠 *Deduction Points Remaining:* `{user.get('deduction_points', 5)}`"
     )
 
-    # Generate dedicated Corkboard Investigation Image
     suspect_names = ", ".join([s['name'] for s in case.get('suspects', [])])
     evidence_board_url = ai.generate_image_url(f"suspects: {suspect_names}", case.get("theme", "victorian"), mode="evidence_board")
 
@@ -584,7 +583,7 @@ async def evaluate_accusation(call: types.CallbackQuery):
     if case.get("is_real_case") and case.get("historical_context"):
         hc = case["historical_context"]
         headline = hc.get("newspaper_headline", "THE MORNING POST: SPECIAL EDITION")
-        year = hc.get("newspaper_year", "1998")
+        year = hc.get("newspaper_year", "2000")
         real_name = hc.get("real_case_name", "Historical Crime")
         year_place = hc.get("year_and_place", "")
         synopsis = hc.get("factual_synopsis", "")
