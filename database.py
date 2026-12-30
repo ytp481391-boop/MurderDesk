@@ -21,9 +21,9 @@ if MONGO_URI:
         users_col = db["users"]
         cases_col = db["cases"]
         mongo_available = True
-        print("✅ MongoDB Connected & Verified!", flush=True)
+        print("✅ MongoDB Connected & Active!", flush=True)
     except Exception as e:
-        print(f"⚡ MongoDB connection bypassed ({e}). Using ultra-fast in-memory fallback.", flush=True)
+        print(f"⚡ MongoDB connection skipped ({e}). Using ultra-fast in-memory fallback.", flush=True)
         mongo_available = False
 
 local_users = {}
