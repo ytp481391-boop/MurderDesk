@@ -2,20 +2,20 @@
 graphics.py - Pillow rendering for MurderDesk.
 
 Public API (matches bot.py):
-    await fetch_portrait(url, max_wait=...)                               -> bytes | None
-    await check_image_service(url)                                        -> (bool, str)
-    image_cooldown_seconds()                                              -> int
+    await fetch_portrait(url, timeout=..., max_wait=...)            -> bytes | None
+    await check_image_service(url, timeout=...)                     -> (bool, str)
+    image_cooldown_seconds()                                        -> int
     build_investigation_wall(case_title, suspects, clues, portraits=None) -> bytes (PNG)
-    build_newspaper(masthead, headline, subheadline, body, dateline="")   -> bytes (PNG)
+    build_newspaper(masthead=None, headline="", subheadline="", body="",
+                    dateline="", theme="victorian", portrait=None,
+                    photo_caption="")                                -> bytes (PNG)
 
-suspects:  list of dicts with "name" and "role" keys
-clues:     list of strings (only evidence the player has discovered)
+suspects:  list of dicts with "id", "name" and "role" keys
+clues:     list of dicts {"text": str, "suspect_id": str} (plain strings also accepted)
 portraits: dict mapping suspect name -> image bytes (or None)
 
-build_investigation_wall and build_newspaper are synchronous. Call them with
-asyncio.to_thread() from async code.
+build_* functions are synchronous. Call them with asyncio.to_thread() from async code.
 """
-
 import asyncio
 import io
 import random
@@ -26,11 +26,10 @@ import aiohttp
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 WALL_SIZE = (1280, 900)
-PAPER_SIZE = (900, 1200)
+PAPER_SIZE = (1000, 1400)
 MAX_CACHED_PORTRAITS = 64
-MAX_WALL_SUSPECTS = 5
-MAX_WALL_CLUES = 6
-
+MAX_WALL_SUSPECTS = 6
+MAX_WALL_CLUES = 8
 PORTRAIT_TIMEOUT = 60
 HTTP_HEADERS = {"User-Agent": "MurderDesk/1.0"}
 
@@ -51,8 +50,10 @@ _next_image_slot = 0.0   # monotonic time when the next image request may start
 _FONT_CANDIDATES = {
     "serif_bold": ["DejaVuSerif-Bold.ttf", "timesbd.ttf", "LiberationSerif-Bold.ttf", "georgiab.ttf"],
     "serif": ["DejaVuSerif.ttf", "times.ttf", "LiberationSerif-Regular.ttf", "georgia.ttf"],
+    "sans_bold": ["DejaVuSans-Bold.ttf", "arialbd.ttf", "LiberationSans-Bold.ttf"],
+    "sans": ["DejaVuSans.ttf", "arial.ttf", "LiberationSans-Regular.ttf"],
+    "mono": ["DejaVuSansMono.ttf", "cour.ttf", "LiberationMono-Regular.ttf"],
 }
-
 
 # ---------------------------------------------------------------------------
 # Fonts and text helpers
@@ -62,7 +63,6 @@ def _font(style: str, size: int):
     key = (style, size)
     if key in _font_cache:
         return _font_cache[key]
-
     font = None
     for name in _FONT_CANDIDATES.get(style, []):
         try:
@@ -70,13 +70,11 @@ def _font(style: str, size: int):
             break
         except OSError:
             continue
-
     if font is None:
         try:
             font = ImageFont.load_default(size=size)
         except TypeError:
             font = ImageFont.load_default()
-
     _font_cache[key] = font
     return font
 
@@ -114,6 +112,16 @@ def _wrap_pixels(draw, text, font, max_w):
             current = word
     if current:
         lines.append(current)
+    return lines
+
+
+def _paragraph_lines(draw, text, font, width, max_lines):
+    """Wrap text to width and cut it to max_lines, ending the last line with '...' if cut."""
+    max_lines = max(1, max_lines)
+    lines = _wrap_pixels(draw, text or "", font, width)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        lines[-1] = _truncate(draw, lines[-1], font, width)
     return lines
 
 
@@ -173,28 +181,24 @@ async def _download(url: str, timeout: float):
 
 
 async def fetch_portrait(url, timeout=PORTRAIT_TIMEOUT, max_wait=MAX_IMAGE_WAIT):
-    """Return image bytes, or None if the image is cached-missing, rate limited or failed."""
+    """Return image bytes, or None if the image is rate limited or failed."""
     if not url:
         return None
-
     cached = _portrait_cache.get(url)
     if cached:
         return cached
-
     wait = _reserve_image_slot(max_wait)
     if wait is None:
         print(f"⚠️ Image skipped: provider cooldown ({image_cooldown_seconds()}s left)", flush=True)
         return None
     if wait > 0:
         await asyncio.sleep(wait)
-
     data, reason = await _download(url, timeout)
     if data:
         if len(_portrait_cache) >= MAX_CACHED_PORTRAITS:
             _portrait_cache.pop(next(iter(_portrait_cache)))
         _portrait_cache[url] = data
         return data
-
     print(f"⚠️ Image failed: {reason}", flush=True)
     return None
 
@@ -256,13 +260,11 @@ def _polaroid(name, role, portrait_bytes, photo):
     card_h = photo + 28 + 74
     card = Image.new("RGBA", (card_w, card_h), (246, 243, 232, 255))
     card.paste(_load_portrait(portrait_bytes, (photo, photo)), (14, 14))
-
     d = ImageDraw.Draw(card)
     name_font = _font("serif_bold", 21)
     role_font = _font("serif", 16)
     name = _fit_text(d, name or "Unknown", name_font, card_w - 16)
     role = _fit_text(d, role or "", role_font, card_w - 16)
-
     base_y = photo + 14
     d.text((card_w // 2, base_y + 24), name, font=name_font, fill=(30, 25, 20, 255), anchor="mm")
     d.text((card_w // 2, base_y + 50), role, font=role_font, fill=(80, 70, 60, 255), anchor="mm")
@@ -277,38 +279,46 @@ def _note_image(text, size, font):
     top = 28
     bottom_pad = 14
     width = size[0] - 2 * pad_x
-
     line_h = _text_size(d, "Ag", font)[1] + 5
     max_lines = max(1, (size[1] - top - bottom_pad) // line_h)
-
     lines = _wrap_pixels(d, text, font, width)
     if len(lines) > max_lines:
         lines = lines[:max_lines]
         lines[-1] = _truncate(d, lines[-1], font, width)
-
     y = top
     for line in lines:
         d.text((pad_x, y), line, font=font, fill=(35, 28, 20, 255))
         y += line_h
-
     d.ellipse((size[0] // 2 - 7, 6, size[0] // 2 + 7, 20), fill=PIN_RED)
     return img
 
 
 def _paste_rotated(canvas, img, center, angle):
     rot = img.rotate(angle, expand=True, resample=Image.BICUBIC)
-
     shadow = Image.new("RGBA", rot.size, (0, 0, 0, 255))
     shadow.putalpha(rot.split()[3].point(lambda a: a * 90 // 255))
     shadow = shadow.filter(ImageFilter.GaussianBlur(5))
-
     x = int(center[0] - rot.width / 2)
     y = int(center[1] - rot.height / 2)
     x = max(14, min(x, canvas.width - rot.width - 14))
     y = max(14, min(y, canvas.height - rot.height - 14))
-
     canvas.alpha_composite(shadow, (x + 6, y + 8))
     canvas.alpha_composite(rot, (x, y))
+
+
+def _clue_entries(clues):
+    """Return a list of (text, suspect_id) for every clue that has text."""
+    entries = []
+    for c in clues or []:
+        if isinstance(c, dict):
+            text = str(c.get("text") or "").strip()
+            sid = str(c.get("suspect_id") or "").strip()
+        else:
+            text = str(c or "").strip()
+            sid = ""
+        if text:
+            entries.append((text, sid))
+    return entries[:MAX_WALL_CLUES]
 
 
 def build_investigation_wall(case_title, suspects, clues, portraits=None):
@@ -327,41 +337,47 @@ def build_investigation_wall(case_title, suspects, clues, portraits=None):
     d.text((W // 2, 22 + plate_h // 2), title, font=title_font, fill=(40, 25, 15, 255), anchor="mm")
 
     suspects = list(suspects or [])[:MAX_WALL_SUSPECTS]
-    clues = [c for c in (clues or []) if c][:MAX_WALL_CLUES]
+    entries = _clue_entries(clues)
     n = len(suspects)
-    photo = 200 if n <= 3 else 170
 
-    # Layout
-    card_pos = [(int(W * (i + 1) / (n + 1)), 250) for i in range(n)]
+    # Suspect cards across the top
+    photo = 190 if n <= 3 else (165 if n == 4 else 140)
+    card_h = photo + 28 + 74
+    card_y = 124 + card_h // 2
+    card_pos = [(int(W * (i + 1) / (n + 1)), card_y) for i in range(n)]
+    index_by_id = {str(s.get("id")): i for i, s in enumerate(suspects) if s.get("id")}
 
-    note_w, note_h = 290, 150
-    cols = 3
+    # Evidence notes, ordered by linked suspect so strings run left to right
+    ordered = sorted(entries, key=lambda e: index_by_id.get(e[1], n))
+    count = len(ordered)
+    cols = 4 if count > 3 else max(1, count)
+    note_w = 240 if cols == 4 else 290
+    note_h = 150
     note_pos = []
-    for j in range(len(clues)):
-        row, col = divmod(j, cols)
-        note_pos.append((int(W * (col + 1) / (cols + 1)), 560 + row * 170))
+    for row_start in range(0, count, cols):
+        row_items = min(cols, count - row_start)
+        row_y = 580 + (row_start // cols) * 172
+        for k in range(row_items):
+            note_pos.append((int(W * (k + 1) / (row_items + 1)), row_y))
 
-    # Red string: suspects linked in a chain, and each clue tied to a suspect
-    d = ImageDraw.Draw(canvas)
-    for i in range(n - 1):
-        d.line([card_pos[i], card_pos[i + 1]], fill=STRING_RED, width=4)
-    if n:
-        for j, (nx, ny) in enumerate(note_pos):
-            sx, sy = card_pos[j % n]
-            d.line([(sx, sy), (nx, ny - note_h // 2 + 12)], fill=STRING_RED, width=4)
-
-    if not clues:
+    if not ordered:
         d.text((W // 2, 650), "No evidence logged yet.", font=_font("serif", 28),
                fill=(235, 225, 200, 255), anchor="mm")
 
+    # Red string: only from a clue to the suspect it implicates
+    for (text, sid), (nx, ny) in zip(ordered, note_pos):
+        if sid in index_by_id:
+            sx, sy = card_pos[index_by_id[sid]]
+            d.line([(sx, sy + card_h // 2 - 20), (nx, ny - note_h // 2 + 12)], fill=STRING_RED, width=4)
+
     # Evidence notes
-    note_font = _font("serif", 19)
-    for j, (text, (nx, ny)) in enumerate(zip(clues, note_pos)):
+    note_font = _font("serif", 19 if cols < 4 else 17)
+    for j, ((text, _sid), (nx, ny)) in enumerate(zip(ordered, note_pos)):
         note = _note_image(text, (note_w, note_h), note_font)
         angle = random.Random(j * 7 + 3).uniform(-3, 3)
         _paste_rotated(canvas, note, (nx, ny), angle)
 
-    # Suspect cards
+    # Suspect cards on top of the string
     for i, suspect in enumerate(suspects):
         name = suspect.get("name", "Unknown")
         role = suspect.get("role", "")
@@ -373,99 +389,503 @@ def build_investigation_wall(case_title, suspects, clues, portraits=None):
 
 
 # ---------------------------------------------------------------------------
-# Newspaper
+# Newspaper: genre styles, filler content and illustrations
 # ---------------------------------------------------------------------------
 
-def build_newspaper(masthead, headline, subheadline, body, dateline=""):
+PAPER_STYLES = {
+    "victorian": {
+        "masthead": "The Daily Call",
+        "paper": (233, 222, 192), "stain": (130, 92, 50),
+        "ink": (38, 30, 22), "accent": (122, 28, 22), "accent2": (92, 70, 45),
+        "muted": (95, 80, 62), "box": (226, 211, 172), "frame": (38, 30, 22),
+        "mast_color": (38, 30, 22), "mast_fill": None, "mast_text": None,
+        "head_color": (38, 30, 22), "mast_style": "serif_bold", "head_style": "serif_bold",
+        "body_style": "serif", "mast_size": 80, "border": "double", "neon": False, "dark": False,
+        "art_ink": (38, 30, 22), "art_fill": (240, 230, 205),
+        "weather": "Fog on the Thames, 4°C", "price": "PRICE: 2 PENCE",
+    },
+    "true_crime": {
+        "masthead": "The Night Crier",
+        "paper": (228, 222, 206), "stain": (120, 110, 90),
+        "ink": (18, 18, 18), "accent": (190, 22, 22), "accent2": (40, 40, 40),
+        "muted": (80, 80, 80), "box": (214, 206, 186), "frame": (18, 18, 18),
+        "mast_color": (250, 245, 230), "mast_fill": (190, 22, 22), "mast_text": (250, 245, 230),
+        "head_color": (18, 18, 18), "mast_style": "sans_bold", "head_style": "sans_bold",
+        "body_style": "serif", "mast_size": 92, "border": "thick", "neon": False, "dark": False,
+        "art_ink": (18, 18, 18), "art_fill": (244, 238, 222),
+        "weather": "Rain by evening, 58°F", "price": "PRICE: 5 CENTS",
+    },
+    "cyberpunk": {
+        "masthead": "NEO-TOKYO SIGNAL",
+        "paper": (16, 12, 30), "stain": (0, 0, 0),
+        "ink": (236, 236, 255), "accent": (255, 40, 170), "accent2": (0, 240, 255),
+        "muted": (150, 140, 195), "box": (30, 22, 52), "frame": (255, 40, 170),
+        "mast_color": (0, 240, 255), "mast_fill": None, "mast_text": None,
+        "head_color": (255, 40, 170), "mast_style": "sans_bold", "head_style": "sans_bold",
+        "body_style": "mono", "mast_size": 84, "border": "neon", "neon": True, "dark": True,
+        "art_ink": (0, 240, 255), "art_fill": (30, 22, 52),
+        "weather": "Acid rain, 19°C", "price": "PRICE: 2 CREDITS",
+    },
+    "fantasy": {
+        "masthead": "The Castle Herald",
+        "paper": (222, 205, 160), "stain": (110, 70, 30),
+        "ink": (60, 35, 15), "accent": (120, 30, 20), "accent2": (40, 90, 60),
+        "muted": (100, 80, 55), "box": (212, 192, 145), "frame": (60, 35, 15),
+        "mast_color": (60, 35, 15), "mast_fill": None, "mast_text": None,
+        "head_color": (60, 35, 15), "mast_style": "serif_bold", "head_style": "serif_bold",
+        "body_style": "serif", "mast_size": 80, "border": "double", "neon": False, "dark": False,
+        "art_ink": (60, 35, 15), "art_fill": (232, 214, 172),
+        "weather": "Cold rain from the north, 3°C", "price": "PRICE: 1 SILVER",
+    },
+    "horror": {
+        "masthead": "The Dunwich Ledger",
+        "paper": (190, 200, 182), "stain": (80, 95, 80),
+        "ink": (22, 32, 28), "accent": (70, 120, 90), "accent2": (120, 30, 40),
+        "muted": (70, 85, 75), "box": (178, 188, 170), "frame": (22, 32, 28),
+        "mast_color": (22, 32, 28), "mast_fill": None, "mast_text": None,
+        "head_color": (22, 32, 28), "mast_style": "serif_bold", "head_style": "serif_bold",
+        "body_style": "serif", "mast_size": 82, "border": "double", "neon": False, "dark": False,
+        "art_ink": (22, 32, 28), "art_fill": (200, 210, 192),
+        "weather": "Sea mist, 6°C", "price": "PRICE: 3 PENCE",
+    },
+    "scifi": {
+        "masthead": "The Orbital Dispatch",
+        "paper": (14, 26, 38), "stain": (0, 0, 0),
+        "ink": (205, 235, 240), "accent": (255, 140, 40), "accent2": (80, 220, 220),
+        "muted": (120, 160, 170), "box": (22, 40, 56), "frame": (80, 220, 220),
+        "mast_color": (80, 220, 220), "mast_fill": None, "mast_text": None,
+        "head_color": (255, 140, 40), "mast_style": "sans_bold", "head_style": "sans_bold",
+        "body_style": "sans", "mast_size": 84, "border": "neon", "neon": True, "dark": True,
+        "art_ink": (80, 220, 220), "art_fill": (22, 40, 56),
+        "weather": "Hull temperature stable, 19°C", "price": "PRICE: 1 CREDIT",
+    },
+}
+
+NEWS_CONTENT = {
+    "victorian": {
+        "briefs": [
+            ("MASKED BANDIT ROBS LOMBARD STREET BANK",
+             "A man in a black mask and striped jersey escaped with two hundred pounds in gold sovereigns. Constables have no description beyond the mask.",
+             "robber"),
+            ("CITY MARKET PRICES SOAR",
+             "Cabbages now fetch sixpence a head after the wet spring. Costermongers blame the fog that has ruined the Covent Garden carrots.",
+             "produce"),
+            ("NEW COUGH REMEDY SWEEPS LONDON",
+             "Physicians warn that Dr. Harrow's Lung Tonic holds far more laudanum than its label admits. Sales continue regardless.",
+             "tonic"),
+        ],
+        "ads": [
+            ("Pollard's Greengrocer",
+             "Fresh apples, pears and winter greens. Delivered by Tuesday to all Bow Street addresses.", "produce"),
+            ("Bramwell's Lavender Soap",
+             "Keeps the complexion as fresh as a spring morning. Sold at every chemist in the city.", "tonic"),
+        ],
+        "classified": [
+            "LOST: Brass pocket watch, engraved 'H.B.' Reward offered. Apply Mrs. Hale, Tanner's Row.",
+            "WANTED: Honest coachman for night work. Good wages. Apply Mews Lane, No. 9.",
+        ],
+    },
+    "true_crime": {
+        "briefs": [
+            ("GUNMAN IN MASK HITS SECOND NATIONAL",
+             "Tellers say the robber wore a black silk mask and fled in a green sedan. Twelve thousand dollars is missing and police have no leads.",
+             "robber"),
+            ("SPEAKEASY RAIDED ON DOCK STREET",
+             "Officers closed a basement club after a tip. Five guests and a jazz band were taken in for questioning.",
+             "tonic"),
+            ("MARKET FLOODED WITH CHEAP PRODUCE",
+             "Tomatoes sell for a nickel a pound as valley shipments arrive. Housewives are urged to shop early.",
+             "produce"),
+        ],
+        "ads": [
+            ("Market Street Produce",
+             "Apples three for a dime, potatoes by the sack. Open until nine every night.", "produce"),
+            ("Doc Hartley's Nerve Tonic",
+             "For sleepless nights and jumpy nerves. Two bottles for one dollar, money back if unsatisfied.", "tonic"),
+        ],
+        "classified": [
+            "WANTED: Driver for night work, no questions asked. Apply Pier 9.",
+            "FOR SALE: Packard touring car, low mileage. Inquire at the Ritz Garage.",
+        ],
+    },
+    "cyberpunk": {
+        "briefs": [
+            ("NEON MASK BANDIT HITS SYNBANK TOWER",
+             "Security drones lost the suspect in the sixtieth-floor vents. Losses exceed four million credits.",
+             "robber"),
+            ("HYDRO-FARM RECORD HARVEST",
+             "Vertical farms in Shinjuku report record tomatoes and cucumbers. Synth-protein prices fall again this week.",
+             "produce"),
+            ("CLINIC WARNS OF BOOTLEG IMPLANTS",
+             "Three patients lost neural feeds after installing unlicensed chips. Check your serial numbers before you plug in.",
+             "tonic"),
+        ],
+        "ads": [
+            ("Sakura Hydro Market",
+             "Fresh greens, cherry tomatoes and mango, delivered by drone. Shop now in the Ginza sky-lane.", "produce"),
+            ("NeuroFix Clinic",
+             "Certified implants and free neural checkups. Walk in, glow out. Open all night.", "tonic"),
+        ],
+        "classified": [
+            "WANTED: Runner, no questions. Pay in crypto. Alley 9, Sector Red.",
+            "LOST: Cyber-cat, chrome ears, answers to Byte. Reward: 500 credits.",
+        ],
+    },
+    "fantasy": {
+        "briefs": [
+            ("MASKED ROGUE RAIDS ROYAL TREASURY",
+             "A thief in a black mask and striped jerkin slipped past the guards and vanished with a sack of silver crowns.",
+             "robber"),
+            ("MARKET DAY: TURNIPS AND LEEKS",
+             "Farmers from the western valley brought fine onions, carrots and turnips. The Bakers' Guild requests prompt payment.",
+             "produce"),
+            ("HEALER WARNS OF FEVER",
+             "Maren the apothecary advises boiling well water and drinking willow-bark tonic until the sickness passes.",
+             "tonic"),
+        ],
+        "ads": [
+            ("Greenvale Orchards",
+             "Apples, pears and winter cabbage carted to any castle gate in the realm. Ask for Old Tobias.", "produce"),
+            ("Maren's Elixir House",
+             "Tonics for gout, fever and broken hearts. Ask within, and mind the cat.", "tonic"),
+        ],
+        "classified": [
+            "LOST: Silver ring of House Corran, reward offered. Apply at the Castle gate.",
+            "WANTED: Strong lad to carry barrels. Meals provided. Ask at the Gilded Goose.",
+        ],
+    },
+    "horror": {
+        "briefs": [
+            ("MASKED STRANGER ROBS HARBOUR BANK",
+             "A man in a grey mask and striped coat fled the Dunwich Savings Bank before dawn, leaving wet footprints that stop at the pier.",
+             "robber"),
+            ("FISHING FLEET RETURNS EMPTY",
+             "Boats came back with bare nets and a warning from the harbour master. Fishmongers have raised their prices.",
+             "produce"),
+            ("PHARMACIST CLOSES SHOP",
+             "Mr. Ambrose has shut his doors after a bottle of his tonic was found unlabelled on the pier. Nobody will say why.",
+             "tonic"),
+        ],
+        "ads": [
+            ("Dockside Greengrocer",
+             "Potatoes, onions and fresh-picked cabbage. Cash only, and please do not ask about the cellar.", "produce"),
+            ("Ambrose Nerve Tonic",
+             "Sleep soundly. Guaranteed to quiet the whispers. Two shillings the bottle.", "tonic"),
+        ],
+        "classified": [
+            "FOUND: Brass key with no name. Claim at the lighthouse before the tide.",
+            "LOST: Grey cat, one eye green. Please return to Water Street.",
+        ],
+    },
+    "scifi": {
+        "briefs": [
+            ("MASKED SMUGGLER BREACHES CARGO DECK 4",
+             "A figure in a silver visor and striped flight suit stole medical supplies and vanished into a service shaft.",
+             "robber"),
+            ("HYDROPONICS HARVEST ON DECK 7",
+             "Cucumbers, kale and carrots ripen early. Crew rations rise ten percent this cycle.",
+             "produce"),
+            ("MEDBAY ADVISORY",
+             "The blue tonic is for radiation exposure only. Do not share pharmacy stock with off-shift crew.",
+             "tonic"),
+        ],
+        "ads": [
+            ("Deck 7 Greens Co-op",
+             "Fresh tomatoes, kale and carrots. Pick up at the airlock market, bring your own bag.", "produce"),
+            ("Helix Cryo-Insurance",
+             "Sleep safe through the long voyage. Premiums from one ration bar a month.", "tonic"),
+        ],
+        "classified": [
+            "LOST: Cat named Pilot, last seen in Engineering. Reward: two ration bars.",
+            "WANTED: Pilot for short hops. Hazard pay. Apply Bay 2.",
+        ],
+    },
+}
+
+
+def _art_robber(d, ink, fill, accent):
+    d.polygon([(34, 200), (48, 146), (152, 146), (166, 200)], fill=fill, outline=ink)
+    for y in (160, 174, 188):
+        d.line((44, y, 156, y), fill=accent, width=4)
+    d.ellipse((62, 58, 138, 146), fill=fill, outline=ink, width=4)       # head
+    d.ellipse((50, 26, 150, 66), fill=ink)                                # hat crown
+    d.rounded_rectangle((30, 54, 170, 70), radius=6, fill=ink)            # hat brim
+    d.rounded_rectangle((64, 92, 136, 120), radius=12, fill=ink)          # mask
+    d.ellipse((80, 99, 98, 113), fill=fill)                               # eye holes
+    d.ellipse((102, 99, 120, 113), fill=fill)
+    d.ellipse((128, 122, 194, 194), fill=accent, outline=ink, width=4)    # money sack
+    d.text((161, 158), "$", font=_font("serif_bold", 50), fill=ink, anchor="mm")
+
+
+def _art_produce(d, ink, fill, accent, accent2):
+    d.polygon([(28, 110), (172, 110), (154, 190), (46, 190)], fill=fill, outline=ink)  # basket
+    for x in (66, 100, 134):
+        d.line((x, 116, x - 10, 184), fill=ink, width=2)
+    d.ellipse((46, 72, 96, 122), fill=accent, outline=ink, width=3)                     # apples
+    d.ellipse((104, 66, 154, 116), fill=accent, outline=ink, width=3)
+    d.line((72, 72, 78, 50), fill=ink, width=4)
+    d.polygon([(88, 118), (112, 118), (100, 40)], fill=accent2, outline=ink)            # carrot
+    d.line((100, 40, 96, 26), fill=ink, width=3)
+
+
+def _art_tonic(d, ink, fill, accent, accent2):
+    d.rounded_rectangle((90, 14, 110, 46), radius=4, fill=ink)                          # cork
+    d.rectangle((84, 44, 116, 70), fill=fill, outline=ink, width=3)                     # neck
+    d.rounded_rectangle((50, 66, 150, 186), radius=26, fill=fill, outline=ink, width=4)  # bottle
+    d.rounded_rectangle((64, 104, 136, 156), radius=6, fill=accent, outline=ink, width=2)  # label
+    d.text((100, 130), "TONIC", font=_font("serif_bold", 22), fill=fill, anchor="mm")
+    d.ellipse((66, 84, 76, 94), fill=accent2)                                           # highlight
+
+
+def _art(kind, size, style):
+    """Draw a small illustration in the paper's ink colours and scale it to size."""
+    canvas = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
+    d = ImageDraw.Draw(canvas)
+    ink, fill = style["art_ink"], style["art_fill"]
+    accent, accent2 = style["accent"], style["accent2"]
+    if kind == "produce":
+        _art_produce(d, ink, fill, accent, accent2)
+    elif kind == "tonic":
+        _art_tonic(d, ink, fill, accent, accent2)
+    else:
+        _art_robber(d, ink, fill, accent)
+    return canvas.resize(size, Image.LANCZOS)
+
+
+def _paper_background(style):
     W, H = PAPER_SIZE
-    margin = 56
-
-    # Aged paper: noise, slight blur, darkened edges
-    base = Image.new("RGB", PAPER_SIZE, (234, 222, 190))
+    base = Image.new("RGB", PAPER_SIZE, style["paper"])
     noise = Image.effect_noise(PAPER_SIZE, 28).convert("RGB")
-    paper = Image.blend(base, noise, 0.10).filter(ImageFilter.GaussianBlur(0.5))
-    stain = Image.new("RGB", PAPER_SIZE, (128, 92, 48))
-    vignette = Image.new("L", PAPER_SIZE, 0)
-    ImageDraw.Draw(vignette).rectangle((50, 50, W - 50, H - 50), fill=255)
-    vignette = vignette.filter(ImageFilter.GaussianBlur(70))
-    paper = Image.composite(paper, Image.blend(paper, stain, 0.45), vignette)
+    img = Image.blend(base, noise, 0.10).filter(ImageFilter.GaussianBlur(0.5))
+    if not style["dark"]:
+        stain = Image.new("RGB", PAPER_SIZE, style["stain"])
+        vignette = Image.new("L", PAPER_SIZE, 0)
+        ImageDraw.Draw(vignette).rectangle((50, 50, W - 50, H - 50), fill=255)
+        vignette = vignette.filter(ImageFilter.GaussianBlur(70))
+        img = Image.composite(img, Image.blend(img, stain, 0.45), vignette)
+    canvas = img.convert("RGBA")
+    if style["dark"]:
+        # Faint neon grid for cyberpunk and sci-fi
+        grid = Image.new("RGBA", PAPER_SIZE, (0, 0, 0, 0))
+        gd = ImageDraw.Draw(grid)
+        line_col = style["accent2"] + (34,)
+        for x in range(0, W, 40):
+            gd.line((x, 0, x, H), fill=line_col, width=1)
+        for y in range(0, H, 40):
+            gd.line((0, y, W, y), fill=line_col, width=1)
+        canvas.alpha_composite(grid)
+    return canvas
 
-    img = paper.convert("RGBA")
-    d = ImageDraw.Draw(img)
 
-    d.rectangle((24, 24, W - 24, H - 24), outline=INK, width=2)
+def _draw_frame(d, style):
+    W, H = PAPER_SIZE
+    c = style["frame"]
+    if style["border"] == "thick":
+        d.rectangle((14, 14, W - 14, H - 14), outline=c, width=10)
+    else:
+        d.rectangle((22, 22, W - 22, H - 22), outline=c, width=3)
+        d.rectangle((32, 32, W - 32, H - 32), outline=c, width=1)
+
+
+def _glow_text(canvas, xy, text, font, color, anchor="mt", radius=6):
+    """Draw text with a soft neon glow onto an RGBA canvas (in place)."""
+    layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    ImageDraw.Draw(layer).text(xy, text, font=font, fill=tuple(color) + (255,), anchor=anchor)
+    glow = layer.filter(ImageFilter.GaussianBlur(radius))
+    canvas.alpha_composite(glow)
+    canvas.alpha_composite(layer)
+
+
+def _news_box(canvas, style, box, width):
+    ImageDraw.Draw(canvas).rectangle(box, fill=style["box"], outline=style["frame"], width=width)
+
+
+def _photo_frame(canvas, style, box, portrait, caption):
+    """Accused photo if one is cached, otherwise the drawn robber, with a caption."""
+    x0, y0, x1, y1 = box
+    w, h = x1 - x0, y1 - y0
+    _news_box(canvas, style, box, 2)
+    inner = (w - 20, h - 56)
+    photo = None
+    if portrait:
+        try:
+            photo = _cover(Image.open(io.BytesIO(portrait)).convert("RGB"), inner)
+        except Exception:
+            photo = None
+    if photo is not None:
+        canvas.paste(photo, (x0 + 10, y0 + 10))
+    else:
+        canvas.alpha_composite(_art("robber", inner, style), (x0 + 10, y0 + 10))
+    d = ImageDraw.Draw(canvas)
+    cap_font = _font(style["body_style"], 16)
+    cap = _fit_text(d, caption or "FILE PHOTO", cap_font, w - 20)
+    d.text((x0 + w // 2, y1 - 26), cap, font=cap_font, fill=style["ink"], anchor="mm")
+
+
+def build_newspaper(masthead=None, headline="", subheadline="", body="", dateline="",
+                    theme="victorian", portrait=None, photo_caption=""):
+    style = PAPER_STYLES.get(theme) or PAPER_STYLES["victorian"]
+    content = NEWS_CONTENT.get(theme) or NEWS_CONTENT["victorian"]
+    rng = random.Random(f"{headline}|{theme}")
+    W, H = PAPER_SIZE
+    M = 60
+    canvas = _paper_background(style)
+    d = ImageDraw.Draw(canvas)
+    _draw_frame(d, style)
+    ink, muted, box, frame_c = style["ink"], style["muted"], style["box"], style["frame"]
 
     # Masthead
-    mast_font = _font("serif_bold", 66)
-    mast = _fit_text(d, (masthead or "The Gazette").upper(), mast_font, W - 2 * margin)
-    d.text((W // 2, 52), mast, font=mast_font, fill=INK, anchor="mt")
-    _, mh = _text_size(d, mast, mast_font)
-    y = 52 + mh + 14
-    d.line((margin, y, W - margin, y), fill=INK, width=4)
-    y += 8
-    d.line((margin, y, W - margin, y), fill=INK, width=1)
+    mast_text = (masthead or style["masthead"]).upper()
+    mast_font = None
+    for size in (style["mast_size"], style["mast_size"] - 10, style["mast_size"] - 20, 46):
+        f = _font(style["mast_style"], size)
+        if _text_size(d, mast_text, f)[0] <= W - 2 * M:
+            mast_font = f
+            break
+    if mast_font is None:
+        mast_font = _font(style["mast_style"], 46)
+        mast_text = _fit_text(d, mast_text, mast_font, W - 2 * M)
+    _, mh = _text_size(d, mast_text, mast_font)
+    top = 46
+    if style["mast_fill"]:
+        d.rectangle((M, top - 6, W - M, top + mh + 18), fill=style["mast_fill"])
+        d.text((W // 2, top + mh // 2 + 6), mast_text, font=mast_font,
+               fill=style["mast_text"], anchor="mm")
+        y = top + mh + 30
+    else:
+        if style["neon"]:
+            _glow_text(canvas, (W // 2, top), mast_text, mast_font, style["mast_color"], "mt", 7)
+        else:
+            d.text((W // 2, top), mast_text, font=mast_font, fill=style["mast_color"], anchor="mt")
+        y = top + mh + 22
+    d.line((M, y, W - M, y), fill=frame_c, width=4)
+    y += 7
+    d.line((M, y, W - M, y), fill=frame_c, width=1)
     y += 10
 
-    # Dateline row
-    small_font = _font("serif", 18)
-    if dateline:
-        d.text((margin, y), dateline, font=small_font, fill=INK, anchor="la")
-    d.text((W - margin, y), "PRICE: 2 PENCE", font=small_font, fill=INK, anchor="ra")
-    y += _text_size(d, "Ag", small_font)[1] + 10
-    d.line((margin, y, W - margin, y), fill=INK, width=1)
+    # Dateline row: date, weather and price
+    small = _font(style["body_style"], 19)
+    small_h = _text_size(d, "Ag", small)[1]
+    d.text((M, y), _fit_text(d, dateline or "", small, 300), font=small, fill=muted, anchor="la")
+    d.text((W // 2, y), style["weather"], font=small, fill=muted, anchor="ma")
+    d.text((W - M, y), style["price"], font=small, fill=muted, anchor="ra")
+    y += small_h + 8
+    d.line((M, y, W - M, y), fill=frame_c, width=1)
     y += 14
 
-    # Headline
-    head_font = _font("serif_bold", 54)
-    head_lines = _wrap_pixels(d, (headline or "").upper(), head_font, W - 2 * margin)[:3]
-    head_step = _text_size(d, "Ag", head_font)[1] + 8
+    # Headline: shrink until it fits in two lines
+    head_text = (headline or "").upper()
+    head_w = W - 2 * M
+    head_font, head_lines = None, []
+    for size in (68, 60, 52, 46, 40):
+        f = _font(style["head_style"], size)
+        lines = _wrap_pixels(d, head_text, f, head_w)
+        if len(lines) <= 2:
+            head_font, head_lines = f, lines
+            break
+    if head_font is None:
+        head_font = _font(style["head_style"], 40)
+        head_lines = _paragraph_lines(d, head_text, head_font, head_w, 2)
+    head_step = _text_size(d, "Ag", head_font)[1] + 6
     for line in head_lines:
-        d.text((W // 2, y), line, font=head_font, fill=INK, anchor="ma")
+        if style["neon"]:
+            _glow_text(canvas, (W // 2, y), line, head_font, style["head_color"], "ma", 5)
+        else:
+            d.text((W // 2, y), line, font=head_font, fill=style["head_color"], anchor="ma")
         y += head_step
-    y += 6
+    y += 4
 
     # Subheadline
     if subheadline:
-        sub_font = _font("serif", 26)
+        sub_font = _font(style["body_style"], 25)
         sub_step = _text_size(d, "Ag", sub_font)[1] + 6
-        for line in _wrap_pixels(d, subheadline, sub_font, W - 2 * margin)[:2]:
-            d.text((W // 2, y), line, font=sub_font, fill=INK, anchor="ma")
+        for line in _paragraph_lines(d, subheadline, sub_font, head_w, 2):
+            d.text((W // 2, y), line, font=sub_font, fill=ink, anchor="ma")
             y += sub_step
+    y += 8
+    d.line((M, y, W - M, y), fill=frame_c, width=3)
+    y += 6
+    d.line((M, y, W - M, y), fill=frame_c, width=1)
+    y += 14
+    main_top = y
 
-    y += 10
-    d.line((margin, y, W - margin, y), fill=INK, width=2)
-    y += 16
+    # Section positions, from the bottom up
+    footer_h = 40
+    footer_top = H - 48 - footer_h
+    ads_h = 150
+    ads_top = footer_top - 18 - ads_h
+    briefs_h = 300
+    briefs_top = ads_top - 18 - briefs_h
+    main_bottom = briefs_top - 18
+    gap = 20
 
-    # Two-column body
-    body_font = _font("serif", 21)
-    line_h = _text_size(d, "Ag", body_font)[1] + 7
-    col_gap = 30
-    col_w = (W - 2 * margin - col_gap) // 2
-    bottom = H - margin - 30
-    per_col = max(1, (bottom - y) // line_h)
-    capacity = per_col * 2
+    # Main story: photo on the left, article on the right
+    col_w = 280
+    _photo_frame(canvas, style, (M, main_top, M + col_w, main_bottom), portrait, photo_caption)
+    d = ImageDraw.Draw(canvas)
+    divider_x = M + col_w + 13
+    d.line((divider_x, main_top, divider_x, main_bottom), fill=frame_c, width=1)
+    text_x = M + col_w + 26
+    text_w = W - M - text_x
+    body_font = _font(style["body_style"], 21)
+    line_h = _text_size(d, "Ag", body_font)[1] + 8
+    max_lines = max(1, (main_bottom - main_top) // line_h)
+    body_lines = _paragraph_lines(d, " ".join((body or "").split()), body_font, text_w, max_lines)
+    for i, line in enumerate(body_lines):
+        d.text((text_x, main_top + i * line_h), line, font=body_font, fill=ink, anchor="la")
 
-    lines = []
-    for para in (body or "").split("\n"):
-        if para.strip():
-            lines.extend(_wrap_pixels(d, para.strip(), body_font, col_w))
-            lines.append("")
+    # Three crime and news briefs
+    bw = (W - 2 * M - 2 * gap) // 3
+    for i, (title, text, art) in enumerate(content["briefs"][:3]):
+        x0 = M + i * (bw + gap)
+        x1 = x0 + bw
+        _news_box(canvas, style, (x0, briefs_top, x1, briefs_top + briefs_h), 1)
+        canvas.alpha_composite(_art(art, (84, 84), style), (x0 + (bw - 84) // 2, briefs_top + 12))
+        d = ImageDraw.Draw(canvas)
+        ty = briefs_top + 106
+        tf = _font(style["head_style"], 19)
+        tlh = _text_size(d, "Ag", tf)[1] + 3
+        for line in _paragraph_lines(d, title, tf, bw - 24, 2):
+            d.text((x0 + 12, ty), line, font=tf, fill=style["accent"], anchor="la")
+            ty += tlh
+        ty += 4
+        bf = _font(style["body_style"], 17)
+        blh = _text_size(d, "Ag", bf)[1] + 4
+        max_b = max(1, (briefs_top + briefs_h - 12 - ty) // blh)
+        for line in _paragraph_lines(d, text, bf, bw - 24, max_b):
+            d.text((x0 + 12, ty), line, font=bf, fill=ink, anchor="la")
+            ty += blh
 
-    if len(lines) > capacity:
-        lines = lines[:capacity]
-        for k in range(len(lines) - 1, -1, -1):
-            if lines[k]:
-                lines[k] = _truncate(d, lines[k], body_font, col_w)
-                break
+    # Two adverts
+    aw = (W - 2 * M - gap) // 2
+    for i, (title, text, art) in enumerate(content["ads"][:2]):
+        x0 = M + i * (aw + gap)
+        x1 = x0 + aw
+        d.rectangle((x0, ads_top, x1, ads_top + ads_h), fill=box, outline=style["accent"], width=2)
+        canvas.alpha_composite(_art(art, (112, 112), style), (x0 + 12, ads_top + (ads_h - 112) // 2))
+        d = ImageDraw.Draw(canvas)
+        tx = x0 + 12 + 112 + 14
+        tw_ = x1 - tx - 12
+        d.text((tx, ads_top + 10), "ADVERTISEMENT", font=_font("sans", 12), fill=muted, anchor="la")
+        af = _font(style["head_style"], 20)
+        ay = ads_top + 30
+        alh = _text_size(d, "Ag", af)[1] + 2
+        for line in _paragraph_lines(d, title, af, tw_, 2):
+            d.text((tx, ay), line, font=af, fill=style["accent"], anchor="la")
+            ay += alh
+        ay += 3
+        abf = _font(style["body_style"], 16)
+        ablh = _text_size(d, "Ag", abf)[1] + 3
+        max_a = max(1, (ads_top + ads_h - 10 - ay) // ablh)
+        for line in _paragraph_lines(d, text, abf, tw_, max_a):
+            d.text((tx, ay), line, font=abf, fill=ink, anchor="la")
+            ay += ablh
 
-    for col in range(2):
-        x = margin + col * (col_w + col_gap)
-        column_lines = lines[col * per_col:(col + 1) * per_col]
-        for i, line in enumerate(column_lines):
-            if line:
-                d.text((x, y + i * line_h), line, font=body_font, fill=INK, anchor="la")
+    # Footer: classifieds strip
+    d = ImageDraw.Draw(canvas)
+    d.line((M, footer_top - 6, W - M, footer_top - 6), fill=frame_c, width=2)
+    cf = _font("mono" if style["dark"] else "serif", 17)
+    classified = _fit_text(d, rng.choice(content["classified"]), cf, W - 2 * M)
+    d.text((W // 2, footer_top + footer_h // 2), classified, font=cf, fill=muted, anchor="mm")
 
-    mid = margin + col_w + col_gap // 2
-    d.line((mid, y, mid, bottom), fill=INK, width=1)
-
-    return _to_png(img)
+    return _to_png(canvas)
