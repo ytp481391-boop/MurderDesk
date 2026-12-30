@@ -21,6 +21,7 @@ if not BOT_TOKEN:
 OWNER_ID = int(os.getenv("OWNER_ID", "8616399296"))
 NEWSPAPER_MASTHEAD = "The Daily Call"
 PORTRAIT_CACHE_LIMIT = 100
+SCENE_CACHE_LIMIT = 100
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -28,6 +29,7 @@ dp = Dispatcher()
 active_interrogations = {}   # user_id -> suspect_id
 interrogation_logs = {}      # (user_id, suspect_id) -> [{"q": str, "a": str}]
 portrait_cache = {}          # (case_id, suspect_id) -> image bytes
+scene_cache = {}             # (case_id, location_id) -> image bytes
 
 CLUE_STOPWORDS = {
     "inspect", "examine", "check", "search", "look", "review", "question", "study",
@@ -183,9 +185,9 @@ async def send_image(chat_id: int, img: bytes, caption: str, markup=None):
     await send_text(chat_id, caption, markup)
 
 
-async def fetch_image(url: str):
+async def fetch_image(url: str, max_wait: float = gfx.MAX_IMAGE_WAIT):
     try:
-        return await gfx.fetch_portrait(url)
+        return await gfx.fetch_portrait(url, max_wait=max_wait)
     except Exception as e:
         print(f"⚠️ Image fetch failed: {e}", flush=True)
         return None
@@ -284,10 +286,19 @@ async def render_scene(chat_id: int, case: dict, lang: str):
     rows.append([("👥 Interrogate", "menu_interrogate"), ("🗺️ Travel", "menu_travel")])
     rows.append([("🧶 Investigation Wall", "menu_notebook"), ("🧠 Hint (1 🧠)", "action_hint")])
     rows.append([("⚖️ Accuse", "menu_accuse")])
-
     markup = make_kb(rows)
-    url = ai.generate_image_url(loc.get("image_prompt", loc["name"]), case.get("theme", "victorian"), mode="scene")
-    img = await fetch_image(url)
+
+    # Reuse the room's picture once it has been generated, so revisiting a room costs no image request.
+    key = (case.get("_id"), loc.get("id"))
+    img = scene_cache.get(key)
+    if img is None:
+        url = ai.generate_image_url(loc.get("image_prompt", loc["name"]), case.get("theme", "victorian"), mode="scene")
+        img = await fetch_image(url)
+        if img:
+            if len(scene_cache) >= SCENE_CACHE_LIMIT:
+                scene_cache.pop(next(iter(scene_cache)))
+            scene_cache[key] = img
+
     if img:
         await send_image(chat_id, img, caption, markup)
     else:
@@ -676,8 +687,7 @@ async def cmd_test_api(message: types.Message):
     status = await message.answer("🔍 Running diagnostics on Groq, Neon DB, the image CDN and Pillow...")
     diag = await ai.run_diagnostics(db.db_available)
 
-    test_img = await fetch_image(ai.generate_image_url("test scene", mode="scene"))
-    img_ok = test_img is not None
+    img_ok, img_reason = await gfx.check_image_service(ai.generate_image_url("test scene", mode="scene"))
 
     try:
         await asyncio.to_thread(gfx.build_newspaper, NEWSPAPER_MASTHEAD, "TEST", "", "Diagnostic render.")
@@ -690,18 +700,23 @@ async def cmd_test_api(message: types.Message):
     neon_ok = diag["neon"]["ok"]
     groq_icon = "🟢" if groq["ok"] else "🔴"
     neon_icon = "🟢" if neon_ok else "🟡"
-    img_icon = "🟢" if img_ok else "🔴"
+    if img_ok:
+        img_icon = "🟢"
+    elif "rate limited" in img_reason:
+        img_icon = "🟡"
+    else:
+        img_icon = "🔴"
     pillow_icon = "🟢" if pillow_ok else "🔴"
     neon_text = "CONNECTED" if neon_ok else "IN-MEMORY FALLBACK"
-    img_text = "OK" if img_ok else "FAILED (images will fall back to text)"
+    img_text = "OK" if img_ok else f"{img_reason} (the game sends text instead)"
     pillow_text = "OK" if pillow_ok else "FAILED (wall and newspaper will fall back to text)"
     overall = ("All systems operational! Ready to solve mysteries. 🚀"
-               if groq["ok"] and img_ok and pillow_ok else
+               if groq["ok"] and pillow_ok else
                "⚠️ Check the Render logs for the errors above.")
 
     report = (
         "🛠️ SYSTEM DIAGNOSTIC REPORT\n\n"
-        f"{groq_icon} Groq ({ai.GROQ_MODEL}): {'ONLINE' if groq['ok'] else 'OFFLINE'}\n"
+        f"{groq_icon} Groq ({ai.ACTIVE_MODEL}): {'ONLINE' if groq['ok'] else 'OFFLINE'}\n"
         f"   Latency: {groq['latency']}s | Reply: {groq['reply']}\n\n"
         f"{neon_icon} Neon PostgreSQL: {neon_text}\n\n"
         f"{img_icon} Image CDN (Pollinations): {img_text}\n\n"
