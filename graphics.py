@@ -2,32 +2,37 @@
 graphics.py - Pillow rendering for MurderDesk.
 
 Public API (matches bot.py):
-    await fetch_portrait(url, timeout=..., max_wait=...)            -> bytes | None
-    await check_image_service(url, timeout=...)                     -> (bool, str)
-    image_cooldown_seconds()                                        -> int
-    build_investigation_wall(case_title, suspects, clues, portraits=None) -> bytes (PNG)
+    await fetch_portrait(url, timeout=..., max_wait=...)                       -> bytes | None
+    await check_image_service(url, timeout=...)                                -> (bool, str)
+    image_cooldown_seconds()                                                   -> int
+    text_layout_status()                                                       -> str
+    build_investigation_wall(case_title, suspects, clues, portraits=None,
+                             lang="en")                                        -> bytes (PNG)
     build_newspaper(masthead=None, headline="", subheadline="", body="",
                     dateline="", theme="victorian", portrait=None,
-                    photo_caption="")                                -> bytes (PNG)
+                    photo_caption="", lang="en")                               -> bytes (PNG)
 
 suspects:  list of dicts with "id", "name" and "role" keys
 clues:     list of dicts {"text": str, "suspect_id": str} (plain strings also accepted)
 portraits: dict mapping suspect name -> image bytes (or None)
+lang:      language code. Unknown codes use English. A language is enabled here by adding
+           its entries to LABELS and NEWS_CONTENT.
 
 build_* functions are synchronous. Call them with asyncio.to_thread() from async code.
 """
+
 import asyncio
 import io
+import os
 import random
 import re
 import time
 
 import aiohttp
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, features
 
 WALL_SIZE = (1280, 900)
 PAPER_SIZE = (1000, 1400)
-MAX_CACHED_PORTRAITS = 64
 MAX_WALL_SUSPECTS = 6
 MAX_WALL_CLUES = 8
 PORTRAIT_TIMEOUT = 60
@@ -43,10 +48,25 @@ INK = (38, 30, 22, 255)
 PIN_RED = (190, 25, 30, 255)
 STRING_RED = (185, 22, 30, 255)
 
-_portrait_cache: dict = {}
-_font_cache: dict = {}
+# Wall and newspaper labels. Add a language here to enable it.
+LABELS = {
+    "en": {
+        "wall_empty": "No evidence logged yet.",
+        "untitled": "Unsolved Case",
+        "unknown": "Unknown",
+        "advert": "ADVERTISEMENT",
+        "file_photo": "FILE PHOTO",
+    },
+}
+
 _next_image_slot = 0.0   # monotonic time when the next image request may start
 
+# ---------------------------------------------------------------------------
+# Fonts
+# ---------------------------------------------------------------------------
+FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+
+# System fonts, tried first for Latin and Cyrillic.
 _FONT_CANDIDATES = {
     "serif_bold": ["DejaVuSerif-Bold.ttf", "timesbd.ttf", "LiberationSerif-Bold.ttf", "georgiab.ttf"],
     "serif": ["DejaVuSerif.ttf", "times.ttf", "LiberationSerif-Regular.ttf", "georgia.ttf"],
@@ -55,16 +75,46 @@ _FONT_CANDIDATES = {
     "mono": ["DejaVuSansMono.ttf", "cour.ttf", "LiberationMono-Regular.ttf"],
 }
 
-# ---------------------------------------------------------------------------
-# Fonts and text helpers
-# ---------------------------------------------------------------------------
+# Bundled fonts in the repo's fonts/ folder.
+# Latin and Cyrillic use Noto Sans. Hindi uses Noto Sans Devanagari.
+BUNDLED_FONTS = {
+    ("latin", False): ["NotoSans-Regular.ttf"],
+    ("latin", True): ["NotoSans-Bold.ttf", "NotoSans-Regular.ttf"],
+    ("devanagari", False): ["NotoSansDevanagari-Regular.ttf"],
+    ("devanagari", True): ["NotoSansDevanagari-Bold.ttf", "NotoSansDevanagari-Regular.ttf"],
+}
 
-def _font(style: str, size: int):
-    key = (style, size)
+_font_cache = {}
+_warned = set()
+
+
+def _warn_once(key: str, message: str):
+    if key not in _warned:
+        _warned.add(key)
+        print(message, flush=True)
+
+
+def _resolve_lang(lang: str) -> str:
+    return lang if lang in LABELS else "en"
+
+
+def _font(style: str, size: int, lang: str = "en"):
+    script = "devanagari" if lang == "hi" else "latin"
+    key = (style, size, script)
     if key in _font_cache:
         return _font_cache[key]
+    bold = style.endswith("_bold")
+    bundled = [os.path.join(FONT_DIR, name) for name in BUNDLED_FONTS.get((script, bold), [])]
+    system = list(_FONT_CANDIDATES.get(style, []))
+    if script == "devanagari":
+        candidates = bundled
+        if not any(os.path.exists(path) for path in bundled):
+            _warn_once("hindi-font", "⚠️ Hindi font missing: add fonts/NotoSansDevanagari-Regular.ttf")
+            candidates = system
+    else:
+        candidates = system + bundled
     font = None
-    for name in _FONT_CANDIDATES.get(style, []):
+    for name in candidates:
         try:
             font = ImageFont.truetype(name, size)
             break
@@ -79,9 +129,31 @@ def _font(style: str, size: int):
     return font
 
 
+def text_layout_status() -> str:
+    """Short status for /testapi: whether Hindi shaping and the Devanagari font are available."""
+    try:
+        raqm = bool(features.check("raqm"))
+    except Exception:
+        raqm = False
+    layout = "RAQM layout (Hindi shaping OK)" if raqm else "basic layout (Hindi may look broken)"
+    font_ok = os.path.exists(os.path.join(FONT_DIR, "NotoSansDevanagari-Regular.ttf"))
+    return f"{layout}; Devanagari font {'found' if font_ok else 'missing'}"
+
+
+# ---------------------------------------------------------------------------
+# Text helpers
+# ---------------------------------------------------------------------------
 def _text_size(draw, text, font):
     left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
     return right - left, bottom - top
+
+
+def _line_h(draw, font, lang="en", extra=0):
+    """Line height for a font. Devanagari needs more room for vowel marks above the line."""
+    sample = "कीग" if lang == "hi" else "Ag"
+    if lang == "hi":
+        extra += 8
+    return _text_size(draw, sample, font)[1] + extra
 
 
 def _fit_text(draw, text, font, max_w):
@@ -134,7 +206,6 @@ def _to_png(img):
 # ---------------------------------------------------------------------------
 # Image requests (rate limited)
 # ---------------------------------------------------------------------------
-
 def image_cooldown_seconds() -> int:
     """Seconds until the next image request is allowed. 0 means a request can go now."""
     return max(0, int(_next_image_slot - time.monotonic()))
@@ -181,12 +252,10 @@ async def _download(url: str, timeout: float):
 
 
 async def fetch_portrait(url, timeout=PORTRAIT_TIMEOUT, max_wait=MAX_IMAGE_WAIT):
-    """Return image bytes, or None if the image is rate limited or failed."""
+    """Return image bytes, or None if the image is rate limited or failed.
+    Caching is done by bot.py, keyed by case and suspect or room, because every URL has a random seed."""
     if not url:
         return None
-    cached = _portrait_cache.get(url)
-    if cached:
-        return cached
     wait = _reserve_image_slot(max_wait)
     if wait is None:
         print(f"⚠️ Image skipped: provider cooldown ({image_cooldown_seconds()}s left)", flush=True)
@@ -195,9 +264,6 @@ async def fetch_portrait(url, timeout=PORTRAIT_TIMEOUT, max_wait=MAX_IMAGE_WAIT)
         await asyncio.sleep(wait)
     data, reason = await _download(url, timeout)
     if data:
-        if len(_portrait_cache) >= MAX_CACHED_PORTRAITS:
-            _portrait_cache.pop(next(iter(_portrait_cache)))
-        _portrait_cache[url] = data
         return data
     print(f"⚠️ Image failed: {reason}", flush=True)
     return None
@@ -214,7 +280,6 @@ async def check_image_service(url, timeout=PORTRAIT_TIMEOUT):
 # ---------------------------------------------------------------------------
 # Image processing
 # ---------------------------------------------------------------------------
-
 def _cover(img, size):
     """Scale and centre-crop an image to fill size exactly."""
     tw, th = size
@@ -248,22 +313,22 @@ def _load_portrait(data, size):
 # ---------------------------------------------------------------------------
 # Investigation wall
 # ---------------------------------------------------------------------------
-
 def _cork_background(size):
     base = Image.new("RGB", size, (176, 128, 84))
     noise = Image.effect_noise(size, 60).convert("RGB")
     return Image.blend(base, noise, 0.25).filter(ImageFilter.GaussianBlur(0.8))
 
 
-def _polaroid(name, role, portrait_bytes, photo):
+def _polaroid(name, role, portrait_bytes, photo, lang="en"):
+    L = LABELS[lang]
     card_w = photo + 28
     card_h = photo + 28 + 74
     card = Image.new("RGBA", (card_w, card_h), (246, 243, 232, 255))
     card.paste(_load_portrait(portrait_bytes, (photo, photo)), (14, 14))
     d = ImageDraw.Draw(card)
-    name_font = _font("serif_bold", 21)
-    role_font = _font("serif", 16)
-    name = _fit_text(d, name or "Unknown", name_font, card_w - 16)
+    name_font = _font("serif_bold", 21, lang)
+    role_font = _font("serif", 16, lang)
+    name = _fit_text(d, name or L["unknown"], name_font, card_w - 16)
     role = _fit_text(d, role or "", role_font, card_w - 16)
     base_y = photo + 14
     d.text((card_w // 2, base_y + 24), name, font=name_font, fill=(30, 25, 20, 255), anchor="mm")
@@ -272,14 +337,14 @@ def _polaroid(name, role, portrait_bytes, photo):
     return card
 
 
-def _note_image(text, size, font):
+def _note_image(text, size, font, lang="en"):
     img = Image.new("RGBA", size, (250, 246, 222, 255))
     d = ImageDraw.Draw(img)
     pad_x = 16
     top = 28
     bottom_pad = 14
     width = size[0] - 2 * pad_x
-    line_h = _text_size(d, "Ag", font)[1] + 5
+    line_h = _line_h(d, font, lang, 5)
     max_lines = max(1, (size[1] - top - bottom_pad) // line_h)
     lines = _wrap_pixels(d, text, font, width)
     if len(lines) > max_lines:
@@ -321,15 +386,17 @@ def _clue_entries(clues):
     return entries[:MAX_WALL_CLUES]
 
 
-def build_investigation_wall(case_title, suspects, clues, portraits=None):
+def build_investigation_wall(case_title, suspects, clues, portraits=None, lang="en"):
+    lang = _resolve_lang(lang)
+    L = LABELS[lang]
     portraits = portraits or {}
     W, H = WALL_SIZE
     canvas = _cork_background(WALL_SIZE).convert("RGBA")
 
     # Title plate
     d = ImageDraw.Draw(canvas)
-    title_font = _font("serif_bold", 42)
-    title = _fit_text(d, (case_title or "Unsolved Case").upper(), title_font, W - 140)
+    title_font = _font("serif_bold", 42, lang)
+    title = _fit_text(d, (case_title or L["untitled"]).upper(), title_font, W - 140)
     tw, th = _text_size(d, title, title_font)
     plate_h = th + 26
     plate = (W // 2 - tw // 2 - 36, 22, W // 2 + tw // 2 + 36, 22 + plate_h)
@@ -361,7 +428,7 @@ def build_investigation_wall(case_title, suspects, clues, portraits=None):
             note_pos.append((int(W * (k + 1) / (row_items + 1)), row_y))
 
     if not ordered:
-        d.text((W // 2, 650), "No evidence logged yet.", font=_font("serif", 28),
+        d.text((W // 2, 650), L["wall_empty"], font=_font("serif", 28, lang),
                fill=(235, 225, 200, 255), anchor="mm")
 
     # Red string: only from a clue to the suspect it implicates
@@ -371,17 +438,17 @@ def build_investigation_wall(case_title, suspects, clues, portraits=None):
             d.line([(sx, sy + card_h // 2 - 20), (nx, ny - note_h // 2 + 12)], fill=STRING_RED, width=4)
 
     # Evidence notes
-    note_font = _font("serif", 19 if cols < 4 else 17)
+    note_font = _font("serif", 19 if cols < 4 else 17, lang)
     for j, ((text, _sid), (nx, ny)) in enumerate(zip(ordered, note_pos)):
-        note = _note_image(text, (note_w, note_h), note_font)
+        note = _note_image(text, (note_w, note_h), note_font, lang)
         angle = random.Random(j * 7 + 3).uniform(-3, 3)
         _paste_rotated(canvas, note, (nx, ny), angle)
 
     # Suspect cards on top of the string
     for i, suspect in enumerate(suspects):
-        name = suspect.get("name", "Unknown")
+        name = suspect.get("name", "")
         role = suspect.get("role", "")
-        card = _polaroid(name, role, portraits.get(name), photo)
+        card = _polaroid(name, role, portraits.get(name), photo, lang)
         angle = random.Random(i * 31 + 7).uniform(-4, 4)
         _paste_rotated(canvas, card, card_pos[i], angle)
 
@@ -391,7 +458,6 @@ def build_investigation_wall(case_title, suspects, clues, portraits=None):
 # ---------------------------------------------------------------------------
 # Newspaper: genre styles, filler content and illustrations
 # ---------------------------------------------------------------------------
-
 PAPER_STYLES = {
     "victorian": {
         "masthead": "The Daily Call",
@@ -461,7 +527,7 @@ PAPER_STYLES = {
     },
 }
 
-NEWS_CONTENT = {
+NEWS_CONTENT_EN = {
     "victorian": {
         "briefs": [
             ("MASKED BANDIT ROBS LOMBARD STREET BANK",
@@ -602,6 +668,9 @@ NEWS_CONTENT = {
     },
 }
 
+# Filler content per language. Hindi and Russian entries are added when those languages are enabled.
+NEWS_CONTENT = {"en": NEWS_CONTENT_EN}
+
 
 def _art_robber(d, ink, fill, accent):
     d.polygon([(34, 200), (48, 146), (152, 146), (166, 200)], fill=fill, outline=ink)
@@ -700,8 +769,9 @@ def _news_box(canvas, style, box, width):
     ImageDraw.Draw(canvas).rectangle(box, fill=style["box"], outline=style["frame"], width=width)
 
 
-def _photo_frame(canvas, style, box, portrait, caption):
-    """Accused photo if one is cached, otherwise the drawn robber, with a caption."""
+def _photo_frame(canvas, style, box, portrait, caption, lang="en"):
+    """Accused photo if one is available, otherwise the drawn robber, with a caption."""
+    L = LABELS[lang]
     x0, y0, x1, y1 = box
     w, h = x1 - x0, y1 - y0
     _news_box(canvas, style, box, 2)
@@ -717,18 +787,22 @@ def _photo_frame(canvas, style, box, portrait, caption):
     else:
         canvas.alpha_composite(_art("robber", inner, style), (x0 + 10, y0 + 10))
     d = ImageDraw.Draw(canvas)
-    cap_font = _font(style["body_style"], 16)
-    cap = _fit_text(d, caption or "FILE PHOTO", cap_font, w - 20)
+    cap_font = _font(style["body_style"], 16, lang)
+    cap = _fit_text(d, caption or L["file_photo"], cap_font, w - 20)
     d.text((x0 + w // 2, y1 - 26), cap, font=cap_font, fill=style["ink"], anchor="mm")
 
 
 def build_newspaper(masthead=None, headline="", subheadline="", body="", dateline="",
-                    theme="victorian", portrait=None, photo_caption=""):
+                    theme="victorian", portrait=None, photo_caption="", lang="en"):
+    lang = _resolve_lang(lang)
+    L = LABELS[lang]
     style = PAPER_STYLES.get(theme) or PAPER_STYLES["victorian"]
-    content = NEWS_CONTENT.get(theme) or NEWS_CONTENT["victorian"]
+    lang_content = NEWS_CONTENT.get(lang, NEWS_CONTENT["en"])
+    content = lang_content.get(theme) or NEWS_CONTENT_EN["victorian"]
     rng = random.Random(f"{headline}|{theme}")
     W, H = PAPER_SIZE
     M = 60
+
     canvas = _paper_background(style)
     d = ImageDraw.Draw(canvas)
     _draw_frame(d, style)
@@ -738,12 +812,12 @@ def build_newspaper(masthead=None, headline="", subheadline="", body="", datelin
     mast_text = (masthead or style["masthead"]).upper()
     mast_font = None
     for size in (style["mast_size"], style["mast_size"] - 10, style["mast_size"] - 20, 46):
-        f = _font(style["mast_style"], size)
+        f = _font(style["mast_style"], size, lang)
         if _text_size(d, mast_text, f)[0] <= W - 2 * M:
             mast_font = f
             break
     if mast_font is None:
-        mast_font = _font(style["mast_style"], 46)
+        mast_font = _font(style["mast_style"], 46, lang)
         mast_text = _fit_text(d, mast_text, mast_font, W - 2 * M)
     _, mh = _text_size(d, mast_text, mast_font)
     top = 46
@@ -764,8 +838,8 @@ def build_newspaper(masthead=None, headline="", subheadline="", body="", datelin
     y += 10
 
     # Dateline row: date, weather and price
-    small = _font(style["body_style"], 19)
-    small_h = _text_size(d, "Ag", small)[1]
+    small = _font(style["body_style"], 19, lang)
+    small_h = _line_h(d, small, lang)
     d.text((M, y), _fit_text(d, dateline or "", small, 300), font=small, fill=muted, anchor="la")
     d.text((W // 2, y), style["weather"], font=small, fill=muted, anchor="ma")
     d.text((W - M, y), style["price"], font=small, fill=muted, anchor="ra")
@@ -778,15 +852,15 @@ def build_newspaper(masthead=None, headline="", subheadline="", body="", datelin
     head_w = W - 2 * M
     head_font, head_lines = None, []
     for size in (68, 60, 52, 46, 40):
-        f = _font(style["head_style"], size)
+        f = _font(style["head_style"], size, lang)
         lines = _wrap_pixels(d, head_text, f, head_w)
         if len(lines) <= 2:
             head_font, head_lines = f, lines
             break
     if head_font is None:
-        head_font = _font(style["head_style"], 40)
+        head_font = _font(style["head_style"], 40, lang)
         head_lines = _paragraph_lines(d, head_text, head_font, head_w, 2)
-    head_step = _text_size(d, "Ag", head_font)[1] + 6
+    head_step = _line_h(d, head_font, lang, 6)
     for line in head_lines:
         if style["neon"]:
             _glow_text(canvas, (W // 2, y), line, head_font, style["head_color"], "ma", 5)
@@ -797,8 +871,8 @@ def build_newspaper(masthead=None, headline="", subheadline="", body="", datelin
 
     # Subheadline
     if subheadline:
-        sub_font = _font(style["body_style"], 25)
-        sub_step = _text_size(d, "Ag", sub_font)[1] + 6
+        sub_font = _font(style["body_style"], 25, lang)
+        sub_step = _line_h(d, sub_font, lang, 6)
         for line in _paragraph_lines(d, subheadline, sub_font, head_w, 2):
             d.text((W // 2, y), line, font=sub_font, fill=ink, anchor="ma")
             y += sub_step
@@ -821,14 +895,15 @@ def build_newspaper(masthead=None, headline="", subheadline="", body="", datelin
 
     # Main story: photo on the left, article on the right
     col_w = 280
-    _photo_frame(canvas, style, (M, main_top, M + col_w, main_bottom), portrait, photo_caption)
+    _photo_frame(canvas, style, (M, main_top, M + col_w, main_bottom), portrait,
+                 photo_caption or L["file_photo"], lang)
     d = ImageDraw.Draw(canvas)
     divider_x = M + col_w + 13
     d.line((divider_x, main_top, divider_x, main_bottom), fill=frame_c, width=1)
     text_x = M + col_w + 26
     text_w = W - M - text_x
-    body_font = _font(style["body_style"], 21)
-    line_h = _text_size(d, "Ag", body_font)[1] + 8
+    body_font = _font(style["body_style"], 21, lang)
+    line_h = _line_h(d, body_font, lang, 8)
     max_lines = max(1, (main_bottom - main_top) // line_h)
     body_lines = _paragraph_lines(d, " ".join((body or "").split()), body_font, text_w, max_lines)
     for i, line in enumerate(body_lines):
@@ -843,14 +918,14 @@ def build_newspaper(masthead=None, headline="", subheadline="", body="", datelin
         canvas.alpha_composite(_art(art, (84, 84), style), (x0 + (bw - 84) // 2, briefs_top + 12))
         d = ImageDraw.Draw(canvas)
         ty = briefs_top + 106
-        tf = _font(style["head_style"], 19)
-        tlh = _text_size(d, "Ag", tf)[1] + 3
+        tf = _font(style["head_style"], 19, lang)
+        tlh = _line_h(d, tf, lang, 3)
         for line in _paragraph_lines(d, title, tf, bw - 24, 2):
             d.text((x0 + 12, ty), line, font=tf, fill=style["accent"], anchor="la")
             ty += tlh
         ty += 4
-        bf = _font(style["body_style"], 17)
-        blh = _text_size(d, "Ag", bf)[1] + 4
+        bf = _font(style["body_style"], 17, lang)
+        blh = _line_h(d, bf, lang, 4)
         max_b = max(1, (briefs_top + briefs_h - 12 - ty) // blh)
         for line in _paragraph_lines(d, text, bf, bw - 24, max_b):
             d.text((x0 + 12, ty), line, font=bf, fill=ink, anchor="la")
@@ -866,16 +941,16 @@ def build_newspaper(masthead=None, headline="", subheadline="", body="", datelin
         d = ImageDraw.Draw(canvas)
         tx = x0 + 12 + 112 + 14
         tw_ = x1 - tx - 12
-        d.text((tx, ads_top + 10), "ADVERTISEMENT", font=_font("sans", 12), fill=muted, anchor="la")
-        af = _font(style["head_style"], 20)
+        d.text((tx, ads_top + 10), L["advert"], font=_font("sans", 12, lang), fill=muted, anchor="la")
+        af = _font(style["head_style"], 20, lang)
         ay = ads_top + 30
-        alh = _text_size(d, "Ag", af)[1] + 2
+        alh = _line_h(d, af, lang, 2)
         for line in _paragraph_lines(d, title, af, tw_, 2):
             d.text((tx, ay), line, font=af, fill=style["accent"], anchor="la")
             ay += alh
         ay += 3
-        abf = _font(style["body_style"], 16)
-        ablh = _text_size(d, "Ag", abf)[1] + 3
+        abf = _font(style["body_style"], 16, lang)
+        ablh = _line_h(d, abf, lang, 3)
         max_a = max(1, (ads_top + ads_h - 10 - ay) // ablh)
         for line in _paragraph_lines(d, text, abf, tw_, max_a):
             d.text((tx, ay), line, font=abf, fill=ink, anchor="la")
@@ -884,7 +959,7 @@ def build_newspaper(masthead=None, headline="", subheadline="", body="", datelin
     # Footer: classifieds strip
     d = ImageDraw.Draw(canvas)
     d.line((M, footer_top - 6, W - M, footer_top - 6), fill=frame_c, width=2)
-    cf = _font("mono" if style["dark"] else "serif", 17)
+    cf = _font("mono" if style["dark"] else "serif", 17, lang)
     classified = _fit_text(d, rng.choice(content["classified"]), cf, W - 2 * M)
     d.text((W // 2, footer_top + footer_h // 2), classified, font=cf, fill=muted, anchor="mm")
 
