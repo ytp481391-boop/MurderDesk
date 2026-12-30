@@ -1,35 +1,581 @@
 import os
+import re
 import uuid
 import asyncio
+
+import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-from aiogram.utils.keyboard import InlineKeyboardBuilder
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, BufferedInputFile
 
 import database as db
 import ai_engine as ai
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-OWNER_ID = 8616399296
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN is not set")
+
+OWNER_ID = int(os.getenv("OWNER_ID", "8616399296"))
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-active_interrogations = {}
+active_interrogations = {}   # user_id -> suspect_id
+interrogation_logs = {}      # (user_id, suspect_id) -> [{"q": str, "a": str}]
 
-def get_persistent_nav_builder():
-    builder = InlineKeyboardBuilder()
-    builder.button(text="🔎 Inspect Room", callback_data="nav_inspect")
-    builder.button(text="👥 Interrogate", callback_data="menu_interrogate")
-    builder.button(text="🗺️ Travel", callback_data="menu_travel")
-    builder.button(text="📌 Corkboard", callback_data="menu_notebook")
-    builder.button(text="🧠 Hint", callback_data="action_hint")
-    builder.button(text="⚖️ Accuse", callback_data="menu_accuse")
-    builder.adjust(2, 2, 2)
-    return builder
+CLUE_STOPWORDS = {
+    "inspect", "examine", "check", "search", "look", "review", "question", "study",
+    "the", "a", "an", "at", "of", "on", "in", "to", "under", "near", "for", "with", "and", "is",
+}
 
-# --- OWNER DIAGNOSTIC ---
+THEMES = [
+    ("🎩 Victorian Noir (1888)", "victorian"),
+    ("🍸 1930s Gangland Noir", "true_crime"),
+    ("🌆 Cyberpunk Neo-Tokyo", "cyberpunk"),
+    ("🏰 Medieval Dark Castle", "fantasy"),
+    ("🐙 Lovecraftian Horror", "horror"),
+    ("🚀 Deep Space Mystery", "scifi"),
+]
+
+
+# ---------- keyboards ----------
+
+def make_kb(rows):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=text, callback_data=data) for text, data in row]
+        for row in rows
+    ])
+
+
+def back_kb():
+    return make_kb([[("🔙 Back to Room", "nav_inspect")]])
+
+
+def language_kb():
+    return make_kb([[("🇬🇧 English", "lang_en"), ("🇮🇳 हिन्दी", "lang_hi"), ("🇷🇺 Русский", "lang_ru")]])
+
+
+def theme_kb():
+    return make_kb([[(label, f"startcase_{key}")] for label, key in THEMES])
+
+
+# ---------- state & lookups ----------
+
+def clear_user_state(user_id: int):
+    active_interrogations.pop(user_id, None)
+    for key in [k for k in interrogation_logs if k[0] == user_id]:
+        interrogation_logs.pop(key, None)
+
+
+async def get_user(tg_user: types.User) -> dict:
+    return await db.get_or_create_user(tg_user.id, tg_user.full_name)
+
+
+async def load_context(tg_user: types.User):
+    user = await get_user(tg_user)
+    case = await db.get_case(user.get("current_case_id"))
+    return user, case
+
+
+def current_location(case: dict) -> dict:
+    loc_id = case.get("current_location_id")
+    return next((l for l in case["locations"] if l["id"] == loc_id), case["locations"][0])
+
+
+def _tokens(text: str) -> set:
+    out = set()
+    for word in re.findall(r"[a-z]+", text.lower()):
+        if word in CLUE_STOPWORDS:
+            continue
+        if len(word) > 3 and word.endswith("s"):
+            word = word[:-1]
+        out.add(word)
+    return out
+
+
+def match_clue(action: str, clues: list):
+    action_words = _tokens(action)
+    best_idx, best_score = None, 0
+    for idx, clue in enumerate(clues):
+        score = len(action_words & _tokens(clue.get("target", "")))
+        if score > best_score:
+            best_idx, best_score = idx, score
+    return best_idx
+
+
+async def reveal_clue(case: dict, loc: dict, idx: int) -> str:
+    finding = loc["clues"][idx]["finding"]
+    if any(c.get("text") == finding for c in case.get("found_clues", [])):
+        return f"📎 *Already documented:*\n{finding}"
+    case.setdefault("found_clues", []).append({"loc_id": loc["id"], "text": finding})
+    await db.save_case(case)
+    return f"🔎 *New evidence logged:*\n{finding}"
+
+
+# ---------- sending helpers ----------
+
+async def send_text(chat_id: int, text: str, markup=None):
+    try:
+        return await bot.send_message(chat_id, text, reply_markup=markup, parse_mode="Markdown")
+    except TelegramBadRequest as e:
+        print(f"⚠️ Markdown send failed, retrying as plain text: {e}", flush=True)
+        return await bot.send_message(chat_id, text, reply_markup=markup)
+
+
+async def edit_or_send(call: types.CallbackQuery, text: str, markup=None):
+    try:
+        await call.message.edit_text(text, reply_markup=markup, parse_mode="Markdown")
+    except TelegramBadRequest:
+        await send_text(call.message.chat.id, text, markup)
+
+
+async def no_case(chat_id: int):
+    await send_text(chat_id, "No active investigation found. Send /start to begin a new case!")
+
+
+async def fetch_image_bytes(url: str):
+    timeout = aiohttp.ClientTimeout(total=60)
+    for attempt in (1, 2):
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url) as resp:
+                    if resp.status == 200:
+                        data = await resp.read()
+                        if len(data) > 1000:
+                            return data
+                    print(f"⚠️ Image HTTP {resp.status} (attempt {attempt})", flush=True)
+        except Exception as e:
+            print(f"⚠️ Image fetch error (attempt {attempt}): {e}", flush=True)
+        await asyncio.sleep(1)
+    return None
+
+
+async def send_photo_or_text(chat_id: int, image_url: str, caption: str, markup=None):
+    img = await fetch_image_bytes(image_url)
+    if img is None:
+        await send_text(chat_id, caption, markup)
+        return
+
+    def photo():
+        return BufferedInputFile(img, filename="scene.jpg")
+
+    if len(caption) <= 1000:
+        try:
+            await bot.send_photo(chat_id, photo=photo(), caption=caption,
+                                 reply_markup=markup, parse_mode="Markdown")
+            return
+        except TelegramBadRequest as e:
+            print(f"⚠️ send_photo with markdown failed: {e}", flush=True)
+            try:
+                await bot.send_photo(chat_id, photo=photo(), caption=caption, reply_markup=markup)
+                return
+            except TelegramBadRequest as e2:
+                print(f"⚠️ send_photo plain failed: {e2}", flush=True)
+
+    # Caption too long or send failed: picture first, then text with the buttons
+    try:
+        await bot.send_photo(chat_id, photo=photo())
+    except TelegramBadRequest as e:
+        print(f"⚠️ send_photo failed: {e}", flush=True)
+    await send_text(chat_id, caption, markup)
+
+
+# ---------- scene rendering ----------
+
+async def render_scene(chat_id: int, case: dict, lang: str):
+    loc = current_location(case)
+    total = len(loc.get("clues", []))
+    found = len([c for c in case.get("found_clues", []) if c.get("loc_id") == loc["id"]])
+    caption = (
+        f"🏛️ *CURRENT LOCATION: {loc['name']}*\n\n"
+        f"{loc['description']}\n\n"
+        f"🔍 *Documented Findings:* `{found}/{total}`\n\n"
+        f"💬 *Sandbox:* Type any action (e.g. _'Check safe'_ or _'Inspect carpet'_) in chat!"
+    )
+    rows = []
+    clue_buttons = [(f"🔎 {c['target']}"[:60], f"inspect_{idx}")
+                    for idx, c in enumerate(loc.get("clues", []))]
+    for i in range(0, len(clue_buttons), 2):
+        rows.append(clue_buttons[i:i + 2])
+    rows.append([("👥 Interrogate", "menu_interrogate"), ("🗺️ Travel", "menu_travel")])
+    rows.append([("🧶 Investigation Wall", "menu_notebook"), ("🧠 Hint (1 🧠)", "action_hint")])
+    rows.append([("⚖️ Accuse", "menu_accuse")])
+
+    image_url = ai.generate_image_url(loc.get("image_prompt", loc["name"]),
+                                      case.get("theme", "victorian"), mode="scene")
+    await send_photo_or_text(chat_id, image_url, caption, make_kb(rows))
+
+
+# ---------- start, help, profile, abandon ----------
+
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message):
+    user, case = await load_context(message.from_user)
+    if case:
+        kb = make_kb([
+            [("🕵️ Resume Ongoing Investigation", "action_resume")],
+            [("📁 Abandon Case", "action_abandon_confirm")],
+        ])
+        await send_text(message.chat.id,
+                        f"💼 *Ongoing Investigation:* _{case.get('title')}_\nWhat is your directive, Inspector?",
+                        kb)
+        return
+    await send_text(message.chat.id, "🌐 *Select Language / भाषा चुनें / Выберите язык:*", language_kb())
+
+
+@dp.message(Command("help"))
+async def cmd_help(message: types.Message):
+    await send_text(
+        message.chat.id,
+        "🔍 *DETECTIVE INVESTIGATION MANUAL:*\n\n"
+        "• /start - Begin or resume an inquiry\n"
+        "• /notebook - Open the Investigation Wall\n"
+        "• /profile - Check rank & record\n"
+        "• /hint - Spend 1 deduction point for a hint\n"
+        "• /accuse - Open the prosecutor's desk\n"
+        "• /abandon - Close current case\n\n"
+        "💬 *SANDBOX INVESTIGATION:*\n"
+        "Type any action in the room, or talk to a suspect once you are in the interrogation room."
+    )
+
+
+@dp.message(Command("profile"))
+async def cmd_profile(message: types.Message):
+    user = await get_user(message.from_user)
+    rank = user.get("rank", {})
+    stats = user.get("stats", {})
+    text = (
+        f"🎖️ *DETECTIVE BADGE & DOSSIER*\n\n"
+        f"👤 *Investigator:* {user.get('username', 'Detective')}\n"
+        f"⭐ *Rank:* Level {rank.get('level', 1)} — *{rank.get('title', 'Rookie Gumshoe')}*\n"
+        f"📈 *Experience:* `{rank.get('xp', 0)} XP`\n"
+        f"🧠 *Deduction Points:* `{user.get('deduction_points', 0)}`\n\n"
+        f"📊 *Solved Inquiries:* `{stats.get('solved', 0)}`\n"
+        f"❌ *Cold Cases:* `{stats.get('failed', 0)}`\n"
+    )
+    await send_text(message.chat.id, text)
+
+
+@dp.message(Command("abandon"))
+async def cmd_abandon(message: types.Message):
+    await db.update_user_record(message.from_user.id, set_fields={"current_case_id": None})
+    clear_user_state(message.from_user.id)
+    await send_text(message.chat.id, "📂 *Case closed and archived.* Send /start to begin a new investigation!")
+
+
+@dp.callback_query(F.data == "action_abandon_confirm")
+async def callback_abandon(call: types.CallbackQuery):
+    await call.answer()
+    await db.update_user_record(call.from_user.id, set_fields={"current_case_id": None})
+    clear_user_state(call.from_user.id)
+    await edit_or_send(call, "📂 *Active case closed.* Select language below to start fresh:", language_kb())
+
+
+@dp.callback_query(F.data == "action_resume")
+async def callback_resume(call: types.CallbackQuery):
+    await call.answer()
+    user, case = await load_context(call.from_user)
+    if case:
+        await render_scene(call.message.chat.id, case, user.get("language", "en"))
+    else:
+        await no_case(call.message.chat.id)
+
+
+# ---------- setup: language and theme ----------
+
+@dp.callback_query(F.data.startswith("lang_"))
+async def set_language(call: types.CallbackQuery):
+    await call.answer()
+    lang = call.data.split("_", 1)[1]
+    await db.set_user_language(call.from_user.id, lang)
+    await edit_or_send(call, "🎩 *Select your investigation setting:*", theme_kb())
+
+
+@dp.callback_query(F.data.startswith("startcase_"))
+async def start_case(call: types.CallbackQuery):
+    await call.answer()
+    theme = call.data[len("startcase_"):]
+    user = await get_user(call.from_user)
+    lang = user.get("language", "en")
+    chat_id = call.message.chat.id
+
+    loading = await send_text(chat_id, "⏳ *Constructing crime scene, autopsy reports & forensic timelines...*")
+    try:
+        dossier = await ai.generate_fictional_case(theme, lang)
+        case_id = uuid.uuid4().hex[:8]
+        dossier.update({
+            "_id": case_id,
+            "theme": theme,
+            "user_id": call.from_user.id,
+            "current_location_id": dossier["locations"][0]["id"],
+            "found_clues": [],
+        })
+        await db.save_case(dossier)
+        await db.update_user_record(call.from_user.id,
+                                    set_fields={"current_case_id": case_id},
+                                    add_played_case=case_id)
+        clear_user_state(call.from_user.id)
+
+        try:
+            await loading.delete()
+        except TelegramBadRequest:
+            pass
+
+        intro = (
+            f"🚨 *CASE BRIEFING: {dossier.get('title')}*\n\n"
+            f"📅 *Incident Time:* {dossier.get('incident_date')}\n"
+            f"📋 *Coroner's Findings:* {dossier.get('coroner_report')}\n\n"
+            f"📌 *Case Background:* {dossier.get('incident_summary')}"
+        )
+        await send_text(chat_id, intro)
+        await render_scene(chat_id, dossier, lang)
+    except Exception as e:
+        print(f"❌ Error initiating case: {e}", flush=True)
+        await send_text(chat_id, "⚠️ Could not load the investigation. Please choose a theme again!", theme_kb())
+
+
+# ---------- room: navigation and clues ----------
+
+@dp.callback_query(F.data == "nav_inspect")
+async def nav_inspect(call: types.CallbackQuery):
+    await call.answer()
+    user, case = await load_context(call.from_user)
+    active_interrogations.pop(call.from_user.id, None)
+    if case:
+        await render_scene(call.message.chat.id, case, user.get("language", "en"))
+    else:
+        await no_case(call.message.chat.id)
+
+
+@dp.callback_query(F.data.startswith("inspect_"))
+async def inspect_object(call: types.CallbackQuery):
+    await call.answer()
+    _, case = await load_context(call.from_user)
+    if not case:
+        await no_case(call.message.chat.id)
+        return
+    try:
+        idx = int(call.data.split("_", 1)[1])
+    except ValueError:
+        return
+    loc = current_location(case)
+    if idx >= len(loc.get("clues", [])):
+        return
+    text = await reveal_clue(case, loc, idx)
+    await send_text(call.message.chat.id, text, back_kb())
+
+
+# ---------- interrogation ----------
+
+@dp.callback_query(F.data == "menu_interrogate")
+async def interrogate_menu(call: types.CallbackQuery):
+    await call.answer()
+    _, case = await load_context(call.from_user)
+    if not case:
+        await no_case(call.message.chat.id)
+        return
+    rows = []
+    for s in case.get("suspects", []):
+        icon = "👨" if s.get("gender") == "male" else "👩"
+        rows.append([(f"{icon} {s['name']} ({s['role']})"[:60], f"question_{s['id']}")])
+    rows.append([("🔙 Back to Room", "nav_inspect")])
+    await send_text(call.message.chat.id, "👥 *Select a suspect to question:*", make_kb(rows))
+
+
+@dp.callback_query(F.data.startswith("question_"))
+async def start_interrogation_dialogue(call: types.CallbackQuery):
+    await call.answer()
+    suspect_id = call.data[len("question_"):]
+    _, case = await load_context(call.from_user)
+    if not case:
+        await no_case(call.message.chat.id)
+        return
+    suspect = next((s for s in case.get("suspects", []) if s["id"] == suspect_id), None)
+    if not suspect:
+        return
+
+    active_interrogations[call.from_user.id] = suspect_id
+    appearance = suspect.get("appearance") or f"{suspect.get('gender', 'male')} witness in period attire"
+    portrait_url = ai.generate_image_url(
+        f"{appearance}, {suspect.get('personality', '')}",
+        case.get("theme", "victorian"),
+        mode="portrait",
+    )
+    caption = (
+        f"👤 *INTERROGATION ROOM: {suspect['name']}*\n"
+        f"🎭 *Role:* {suspect.get('role')}\n"
+        f"👁️ *Appearance:* {suspect.get('appearance')}\n\n"
+        f"💬 Type your questions in chat. Confront them with evidence you have found."
+    )
+    await send_photo_or_text(call.message.chat.id, portrait_url, caption, back_kb())
+
+
+# ---------- travel ----------
+
+@dp.callback_query(F.data == "menu_travel")
+async def travel_menu(call: types.CallbackQuery):
+    await call.answer()
+    _, case = await load_context(call.from_user)
+    if not case:
+        await no_case(call.message.chat.id)
+        return
+    current = case.get("current_location_id")
+    rows = [[(f"🚶 {loc['name']}"[:60], f"goto_{loc['id']}")]
+            for loc in case["locations"] if loc["id"] != current]
+    rows.append([("🔙 Back to Room", "nav_inspect")])
+    await send_text(call.message.chat.id, "🗺️ *Select your destination on the precinct map:*", make_kb(rows))
+
+
+@dp.callback_query(F.data.startswith("goto_"))
+async def goto_location(call: types.CallbackQuery):
+    await call.answer()
+    new_loc = call.data[len("goto_"):]
+    user, case = await load_context(call.from_user)
+    if not case:
+        await no_case(call.message.chat.id)
+        return
+    if not any(l["id"] == new_loc for l in case["locations"]):
+        return
+    active_interrogations.pop(call.from_user.id, None)
+    case["current_location_id"] = new_loc
+    await db.save_case(case)
+    await render_scene(call.message.chat.id, case, user.get("language", "en"))
+
+
+# ---------- investigation wall ----------
+
+@dp.callback_query(F.data == "menu_notebook")
+@dp.message(Command("notebook"))
+async def show_notebook(event: types.CallbackQuery | types.Message):
+    is_cb = isinstance(event, types.CallbackQuery)
+    chat_id = event.message.chat.id if is_cb else event.chat.id
+    if is_cb:
+        await event.answer()
+
+    _, case = await load_context(event.from_user)
+    if not case:
+        await no_case(chat_id)
+        return
+
+    clues_list = "\n".join(f"• {c['text']}" for c in case.get("found_clues", [])) or "_No documented clues yet._"
+    suspects_list = "\n".join(f"👤 {s['name']} ({s['role']})" for s in case.get("suspects", []))
+    caption = (
+        f"📌 *INVESTIGATION WALL: {case['title']}*\n"
+        f"📅 *Incident Time:* {case.get('incident_date')}\n\n"
+        f"👥 *Suspects Pinned to the Wall:*\n{suspects_list}\n\n"
+        f"🧶 *Evidence Connected by Red String:*\n{clues_list}"
+    )
+    suspect_names = ", ".join(s["name"] for s in case.get("suspects", []))
+    board_url = ai.generate_image_url(f"suspects: {suspect_names}",
+                                      case.get("theme", "victorian"), mode="evidence_board")
+    await send_photo_or_text(chat_id, board_url, caption, back_kb())
+
+
+# ---------- hint ----------
+
+@dp.callback_query(F.data == "action_hint")
+@dp.message(Command("hint"))
+async def give_hint(event: types.CallbackQuery | types.Message):
+    is_cb = isinstance(event, types.CallbackQuery)
+    chat_id = event.message.chat.id if is_cb else event.chat.id
+    if is_cb:
+        await event.answer()
+
+    user, case = await load_context(event.from_user)
+    if not case:
+        await no_case(chat_id)
+        return
+
+    points = user.get("deduction_points", 0)
+    if points < 1:
+        await send_text(chat_id, "❌ You don't have enough deduction points (🧠)!", back_kb())
+        return
+
+    await db.update_user_record(event.from_user.id, inc_fields={"deduction_points": -1})
+
+    hidden = []
+    for loc in case.get("locations", []):
+        for clue in loc.get("clues", []):
+            if not any(f.get("text") == clue["finding"] for f in case.get("found_clues", [])):
+                hidden.append(f"{loc['name']}: {clue['target']}")
+
+    hint = await ai.get_ai_hint(case, user.get("language", "en"), hidden)
+    await send_text(
+        chat_id,
+        f"🧠 *Detective's Intuition:*\n_{hint}_\n\n*(Points Remaining: {points - 1} 🧠)*",
+        back_kb(),
+    )
+
+
+# ---------- accusation ----------
+
+@dp.callback_query(F.data == "menu_accuse")
+@dp.message(Command("accuse"))
+async def accuse_menu(event: types.CallbackQuery | types.Message):
+    is_cb = isinstance(event, types.CallbackQuery)
+    chat_id = event.message.chat.id if is_cb else event.chat.id
+    if is_cb:
+        await event.answer()
+
+    _, case = await load_context(event.from_user)
+    if not case:
+        await no_case(chat_id)
+        return
+
+    rows = [[(f"⚖️ Issue Warrant for {s['name']}"[:60], f"finalaccuse_{s['id']}")]
+            for s in case.get("suspects", [])]
+    rows.append([("🔙 Back to Room", "nav_inspect")])
+    text = ("⚖️ *PROSECUTOR'S DESK*\n"
+            "Review the timeline, the wall and the contradictions. Who committed this murder?")
+    await send_text(chat_id, text, make_kb(rows))
+
+
+@dp.callback_query(F.data.startswith("finalaccuse_"))
+async def evaluate_accusation(call: types.CallbackQuery):
+    await call.answer()
+    suspect_id = call.data[len("finalaccuse_"):]
+    user, case = await load_context(call.from_user)
+    if not case:
+        await no_case(call.message.chat.id)
+        return
+
+    chat_id = call.message.chat.id
+    lang = user.get("language", "en")
+    solution = case.get("solution", {})
+    is_correct = solution.get("culprit_id") == suspect_id
+    summary = solution.get("summary", "The investigation has concluded.")
+    accused = next((s for s in case.get("suspects", []) if s["id"] == suspect_id), {})
+    accused_name = accused.get("name", "the suspect")
+
+    await db.update_user_record(call.from_user.id, set_fields={"current_case_id": None})
+    clear_user_state(call.from_user.id)
+
+    if is_correct:
+        await db.update_user_record(call.from_user.id,
+                                    inc_fields={"rank.xp": 75, "deduction_points": 3, "stats.solved": 1})
+        headline = (case.get("newspaper_headline") or "MURDERER BROUGHT TO JUSTICE").upper()
+        result_title = "🏆 *CASE CRACKED! MASTER DEDUCTION!*"
+    else:
+        await db.update_user_record(call.from_user.id, inc_fields={"stats.failed": 1})
+        headline = f"WRONGFUL ARREST: {accused_name.upper()} — THE REAL KILLER ESCAPES"
+        result_title = "❌ *WRONGFUL ARREST! CASE COLD.*"
+
+    await send_text(chat_id, f"{result_title}\n\n_{summary}_")
+
+    article = await ai.generate_newspaper_article(case, is_correct, accused_name, lang)
+    caption = (
+        f"🗞️ *THE DAILY CALL — SPECIAL INQUEST EDITION*\n\n"
+        f"📰 *{headline}*\n\n"
+        f"{article or summary}\n\n"
+        f"⚖️ *File closed.* Send /start for your next mystery!"
+    )
+    newspaper_url = ai.generate_image_url(headline, case.get("theme", "victorian"), mode="newspaper")
+    await send_photo_or_text(chat_id, newspaper_url, caption)
+
+
+# ---------- owner diagnostics ----------
 
 @dp.message(Command("testapi"))
 async def cmd_test_api(message: types.Message):
@@ -37,532 +583,93 @@ async def cmd_test_api(message: types.Message):
         await message.answer("⛔ Access denied. Admin command only.")
         return
 
-    status_msg = await message.answer("🔍 *Running system diagnostics on Groq, Neon DB & Image CDN...*", parse_mode="Markdown")
+    status = await message.answer("🔍 Running diagnostics on Groq, Neon DB and the image CDN...")
     diag = await ai.run_diagnostics(db.db_available)
+    img_ok = await fetch_image_bytes(ai.generate_image_url("test scene", mode="scene")) is not None
 
-    groq_icon = "🟢" if diag["groq"]["ok"] else "🔴"
-    neon_icon = "🟢" if diag["neon"]["ok"] else "🟡"
-    img_icon = "🟢" if diag["images"]["ok"] else "🔴"
+    groq = diag["groq"]
+    neon_ok = diag["neon"]["ok"]
+    groq_icon = "🟢" if groq["ok"] else "🔴"
+    neon_icon = "🟢" if neon_ok else "🟡"
+    img_icon = "🟢" if img_ok else "🔴"
+    neon_text = "CONNECTED" if neon_ok else "IN-MEMORY FALLBACK"
+    img_text = "OK" if img_ok else "FAILED (images will fall back to text)"
+    overall = ("All systems operational! Ready to solve mysteries. 🚀"
+               if groq["ok"] and img_ok else
+               "⚠️ Check the Render logs for the errors above.")
 
     report = (
-        f"🛠️ *SYSTEM DIAGNOSTIC REPORT:*\n\n"
-        f"{groq_icon} *Groq AI Engine:* {'ONLINE' if diag['groq']['ok'] else 'OFFLINE'}\n"
-        f"  └─ Latency: `{diag['groq']['latency']}s` | Status: _{diag['groq']['reply']}_\n\n"
-        f"{neon_icon} *Neon PostgreSQL Database:* {'CONNECTED & ACTIVE' if diag['neon']['ok'] else 'IN-MEMORY FALLBACK'}\n\n"
-        f"{img_icon} *Pollinations Turbo CDN:* READY (Turbo Mode)\n\n"
-        f"📌 *Status:* {'All systems operational! Ready to solve mysteries. 🚀' if diag['groq']['ok'] else '⚠️ Check GROQ_API_KEY in Render!'}"
+        "🛠️ SYSTEM DIAGNOSTIC REPORT\n\n"
+        f"{groq_icon} Groq ({ai.GROQ_MODEL}): {'ONLINE' if groq['ok'] else 'OFFLINE'}\n"
+        f"   Latency: {groq['latency']}s | Reply: {groq['reply']}\n\n"
+        f"{neon_icon} Neon PostgreSQL: {neon_text}\n\n"
+        f"{img_icon} Image CDN (Pollinations): {img_text}\n\n"
+        f"Status: {overall}"
     )
-    await status_msg.edit_text(report, parse_mode="Markdown")
+    await status.edit_text(report)
 
-# --- GAMEPLAY CORE ---
 
-@dp.message(Command("start"))
-async def cmd_start(message: types.Message):
-    user = await db.get_or_create_user(message.from_user.id, message.from_user.full_name)
-    lang = user.get("language", "en") if user else "en"
-
-    active_case_id = user.get("current_case_id")
-    if active_case_id:
-        case = await db.get_case(active_case_id)
-        if case:
-            kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🕵️ Resume Ongoing Investigation", callback_data="action_resume")],
-                [InlineKeyboardButton(text="📁 Abandon Case (/abandon)", callback_data="action_abandon_confirm")]
-            ])
-            await message.answer(f"💼 *Ongoing Investigation:* _{case.get('title')}_\nWhat is your directive, Inspector?", reply_markup=kb, parse_mode="Markdown")
-            return
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="🇬🇧 English", callback_data="lang_en"),
-            InlineKeyboardButton(text="🇮🇳 हिन्दी", callback_data="lang_hi"),
-            InlineKeyboardButton(text="🇷🇺 Русский", callback_data="lang_ru")
-        ]
-    ])
-    await message.answer("🌐 *Select Language / भाषा चुनें / Выберите язык:*", reply_markup=kb, parse_mode="Markdown")
-
-@dp.message(Command("help"))
-async def cmd_help(message: types.Message):
-    await message.answer(
-        "🔍 *DETECTIVE INVESTIGATION MANUAL:*\n\n"
-        "• /start - Begin or resume an inquiry\n"
-        "• /notebook - Open Evidence Corkboard\n"
-        "• /profile - Check rank & record\n"
-        "• /hint - Intuition deduction\n"
-        "• /accuse - Issue arrest warrant\n"
-        "• /abandon - Close current case\n\n"
-        "💬 *SANDBOX INVESTIGATION:*\n"
-        "Type any custom room action or talk directly with suspects in chat!",
-        parse_mode="Markdown"
-    )
-
-@dp.message(Command("profile"))
-async def cmd_profile(message: types.Message):
-    user = await db.get_or_create_user(message.from_user.id, message.from_user.full_name)
-    rank = user.get("rank", {"level": 1, "title": "Rookie Gumshoe", "xp": 0})
-    stats = user.get("stats", {"solved": 0, "failed": 0})
-
-    badge = (
-        f"🎖️ *DETECTIVE BADGE & DOSSIER*\n\n"
-        f"👤 *Investigator:* {user.get('username', 'Detective')}\n"
-        f"⭐ *Rank:* Level {rank.get('level', 1)} — *{rank.get('title', 'Rookie')}*\n"
-        f"📈 *Experience:* `{rank.get('xp', 0)} XP`\n"
-        f"🧠 *Deduction Points:* `{user.get('deduction_points', 5)} 🧠`\n\n"
-        f"📊 *Solved Inquiries:* `{stats.get('solved', 0)}` 🏆\n"
-        f"❌ *Cold Cases:* `{stats.get('failed', 0)}`\n"
-    )
-    await message.answer(badge, parse_mode="Markdown")
-
-@dp.message(Command("abandon"))
-async def cmd_abandon(message: types.Message):
-    await db.update_user_record(message.from_user.id, set_fields={"current_case_id": None})
-    active_interrogations.pop(message.from_user.id, None)
-    await message.answer("📂 *Case closed and archived.* Send /start to begin a new investigation!", parse_mode="Markdown")
-
-@dp.callback_query(F.data == "action_abandon_confirm")
-async def callback_abandon(call: types.CallbackQuery):
-    await db.update_user_record(call.from_user.id, set_fields={"current_case_id": None})
-    active_interrogations.pop(call.from_user.id, None)
-    await call.message.edit_text("📂 *Active case closed.* Select language below to start fresh:", parse_mode="Markdown")
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="🇬🇧 English", callback_data="lang_en"),
-            InlineKeyboardButton(text="🇮🇳 हिन्दी", callback_data="lang_hi"),
-            InlineKeyboardButton(text="🇷🇺 Русский", callback_data="lang_ru")
-        ]
-    ])
-    await call.message.edit_reply_markup(reply_markup=kb)
-
-@dp.callback_query(F.data == "action_resume")
-async def callback_resume(call: types.CallbackQuery):
-    user = await db.get_or_create_user(call.from_user.id)
-    case = await db.get_case(user.get("current_case_id"))
-    if case:
-        await render_scene(call.message.chat.id, case, user.get("language", "en"))
-    else:
-        await call.message.answer("No active investigation found. Send /start to begin!")
-    await call.answer()
-
-@dp.callback_query(F.data.startswith("lang_"))
-async def set_language(call: types.CallbackQuery):
-    lang = call.data.split("_")[1]
-    await db.set_user_language(call.from_user.id, lang)
-    
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🎩 Victorian Noir (1888)", callback_data="startcase_victorian")],
-        [InlineKeyboardButton(text="🍸 1930s Gangland Noir", callback_data="startcase_true_crime")],
-        [InlineKeyboardButton(text="🌆 Cyberpunk Neo-Tokyo", callback_data="startcase_cyberpunk")],
-        [InlineKeyboardButton(text="🏰 Medieval Dark Castle", callback_data="startcase_fantasy")],
-        [InlineKeyboardButton(text="🐙 Lovecraftian Horror", callback_data="startcase_horror")],
-        [InlineKeyboardButton(text="🚀 Deep Space Mystery", callback_data="startcase_scifi")]
-    ])
-    await call.message.edit_text("🎩 *Select your investigation setting:*", reply_markup=kb, parse_mode="Markdown")
-
-@dp.callback_query(F.data.startswith("startcase_"))
-async def start_case(call: types.CallbackQuery):
-    theme = call.data.replace("startcase_", "")
-    user = await db.get_or_create_user(call.from_user.id)
-    lang = user.get("language", "en") if user else "en"
-
-    loading_msg = await call.message.answer("⏳ *Constructing crime scene, autopsy reports & forensic timelines...*", parse_mode="Markdown")
-
-    try:
-        dossier = await ai.generate_fictional_case(theme, lang)
-        case_id = str(uuid.uuid4())[:8]
-        dossier["_id"] = case_id
-        dossier["theme"] = theme
-        dossier["current_location_id"] = dossier["locations"][0]["id"]
-        dossier["found_clues"] = []
-
-        await db.save_case(dossier)
-        await db.update_user_record(call.from_user.id, set_fields={"current_case_id": case_id}, add_played_case=case_id)
-
-        try:
-            await loading_msg.delete()
-        except Exception:
-            pass
-
-        intro_text = (
-            f"🚨 *CASE BRIEFING: {dossier.get('title')}*\n\n"
-            f"📅 *Incident Time:* {dossier.get('incident_date')}\n"
-            f"📋 *Coroner's Findings:* _{dossier.get('coroner_report')}_\n\n"
-            f"📌 *Case Background:* {dossier.get('incident_summary')}"
-        )
-        await call.message.answer(intro_text, parse_mode="Markdown")
-        await render_scene(call.message.chat.id, dossier, lang)
-    except Exception as e:
-        print(f"❌ Error initiating case: {e}", flush=True)
-        await call.message.answer("⚠️ Could not load investigation. Please choose theme again!")
-
-# --- SCENE RENDERING & GAME LOOP ---
-
-async def render_scene(chat_id: int, case: dict, lang: str):
-    loc_id = case.get("current_location_id")
-    loc = next((l for l in case.get("locations", []) if l["id"] == loc_id), case["locations"][0])
-
-    total_clues = len(loc.get("clues", []))
-    found_in_loc = len([c for c in case.get("found_clues", []) if c.get("loc_id") == loc_id])
-
-    caption = (
-        f"🏛️ *CURRENT LOCATION: {loc['name']}*\n\n"
-        f"{loc['description']}\n\n"
-        f"🔍 *Documented Findings:* `{found_in_loc}/{total_clues}`\n\n"
-        f"💬 *Sandbox:* Type any custom action (e.g. _'Check safe'_ or _'Inspect carpet'_) in chat!"
-    )
-
-    builder = InlineKeyboardBuilder()
-
-    for idx, clue_item in enumerate(loc.get("clues", [])):
-        builder.button(text=f"🔎 {clue_item['target']}", callback_data=f"inspect_{idx}")
-
-    builder.button(text="👥 Interrogate", callback_data="menu_interrogate")
-    builder.button(text="🗺️ Travel", callback_data="menu_travel")
-    builder.button(text="📌 Corkboard", callback_data="menu_notebook")
-    builder.button(text="🧠 Hint (1 🧠)", callback_data="action_hint")
-    builder.button(text="⚖️ Accuse", callback_data="menu_accuse")
-    builder.adjust(1, 2, 2, 1)
-
-    image_url = ai.generate_image_url(loc.get("image_prompt", loc["name"]), case.get("theme", "victorian"), mode="scene")
-
-    try:
-        await bot.send_photo(chat_id=chat_id, photo=image_url, caption=caption, reply_markup=builder.as_markup(), parse_mode="Markdown")
-    except Exception:
-        await bot.send_message(chat_id=chat_id, text=caption, reply_markup=builder.as_markup(), parse_mode="Markdown")
-
-@dp.callback_query(F.data == "nav_inspect")
-async def nav_inspect_fallback(call: types.CallbackQuery):
-    user = await db.get_or_create_user(call.from_user.id)
-    case = await db.get_case(user.get("current_case_id"))
-    active_interrogations.pop(call.from_user.id, None)
-    if case:
-        await render_scene(call.message.chat.id, case, user.get("language", "en"))
-    await call.answer()
-
-@dp.callback_query(F.data.startswith("inspect_"))
-async def inspect_object(call: types.CallbackQuery):
-    idx = int(call.data.split("_")[1])
-    user = await db.get_or_create_user(call.from_user.id)
-    case = await db.get_case(user.get("current_case_id"))
-
-    if not case:
-        await call.answer("No active case.")
-        return
-
-    loc_id = case.get("current_location_id")
-    loc = next((l for l in case.get("locations", []) if l["id"] == loc_id), None)
-
-    if loc and idx < len(loc.get("clues", [])):
-        item = loc["clues"][idx]
-        finding_text = item["finding"]
-
-        is_new = not any(c.get("text") == finding_text for c in case.get("found_clues", []))
-        if is_new:
-            case["found_clues"].append({"loc_id": loc_id, "text": finding_text})
-            await db.save_case(case)
-            await call.answer(f"🔎 DISCOVERY:\n{finding_text}", show_alert=True)
-            await render_scene(call.message.chat.id, case, user.get("language", "en"))
-        else:
-            await call.answer(f"🔎 Already Documented:\n{finding_text}", show_alert=True)
-    else:
-        await call.answer("Nothing of note found.")
-
-# --- SUSPECT INTERROGATION SYSTEM ---
-
-@dp.callback_query(F.data == "menu_interrogate")
-async def interrogate_menu(call: types.CallbackQuery):
-    user = await db.get_or_create_user(call.from_user.id)
-    case = await db.get_case(user.get("current_case_id"))
-    if not case:
-        return
-
-    builder = InlineKeyboardBuilder()
-    for s in case.get("suspects", []):
-        gender_icon = "👨" if s.get("gender") == "male" else "👩"
-        builder.button(text=f"{gender_icon} Interrogate {s['name']} ({s['role']})", callback_data=f"question_{s['id']}")
-
-    builder.attach(get_persistent_nav_builder())
-    builder.adjust(1)
-
-    await call.message.answer("👥 *Select a suspect to bring into questioning:*", reply_markup=builder.as_markup(), parse_mode="Markdown")
-    await call.answer()
-
-@dp.callback_query(F.data.startswith("question_"))
-async def start_interrogation_dialogue(call: types.CallbackQuery):
-    suspect_id = call.data.replace("question_", "")
-    user = await db.get_or_create_user(call.from_user.id)
-    case = await db.get_case(user.get("current_case_id"))
-
-    if not case:
-        return
-
-    suspect = next((s for s in case.get("suspects", []) if s["id"] == suspect_id), None)
-    if not suspect:
-        return
-
-    active_interrogations[call.from_user.id] = suspect["id"]
-
-    gender = suspect.get("gender", "male")
-    appearance = suspect.get("appearance", f"{gender} witness in period attire")
-    portrait_url = ai.generate_image_url(f"{appearance}, {suspect.get('personality')}", case.get("theme", "victorian"), mode="portrait")
-
-    caption = (
-        f"👤 *INTERROGATION ROOM: {suspect['name']}*\n"
-        f"🎭 *Role:* {suspect.get('role')}\n"
-        f"👁️ *Appearance & Demeanor:* {suspect.get('appearance')}\n\n"
-        f"💬 *Detective:* Ask this suspect *anything* by typing your message in chat!\n"
-        f"_(Inquire about their alibi, movements, or confront them with evidence.)_"
-    )
-
-    builder = InlineKeyboardBuilder()
-    builder.button(text="🚪 Return to Room", callback_data="nav_inspect")
-    builder.button(text="📌 Corkboard", callback_data="menu_notebook")
-    builder.button(text="🗺️ Travel", callback_data="menu_travel")
-    builder.button(text="⚖️ Accuse", callback_data="menu_accuse")
-    builder.adjust(2, 2)
-
-    try:
-        await bot.send_photo(chat_id=call.message.chat.id, photo=portrait_url, caption=caption, reply_markup=builder.as_markup(), parse_mode="Markdown")
-    except Exception:
-        await call.message.answer(caption, reply_markup=builder.as_markup(), parse_mode="Markdown")
-    await call.answer()
-
-# --- TRAVEL SYSTEM ---
-
-@dp.callback_query(F.data == "menu_travel")
-async def travel_menu(call: types.CallbackQuery):
-    user = await db.get_or_create_user(call.from_user.id)
-    case = await db.get_case(user.get("current_case_id"))
-    if not case:
-        return
-
-    builder = InlineKeyboardBuilder()
-    for loc in case.get("locations", []):
-        if loc["id"] != case.get("current_location_id"):
-            builder.button(text=f"🚶 Travel to {loc['name']}", callback_data=f"goto_{loc['id']}")
-
-    builder.attach(get_persistent_nav_builder())
-    builder.adjust(1)
-
-    await call.message.answer("🗺️ *Select your destination on the precinct map:*", reply_markup=builder.as_markup(), parse_mode="Markdown")
-    await call.answer()
-
-@dp.callback_query(F.data.startswith("goto_"))
-async def goto_location(call: types.CallbackQuery):
-    new_loc = call.data.replace("goto_", "")
-    user = await db.get_or_create_user(call.from_user.id)
-    lang = user.get("language", "en")
-    case = await db.get_case(user.get("current_case_id"))
-    active_interrogations.pop(call.from_user.id, None)
-
-    if case:
-        case["current_location_id"] = new_loc
-        await db.save_case(case)
-        await render_scene(call.message.chat.id, case, lang)
-    await call.answer()
-
-# --- VISUAL EVIDENCE BOARD (CORKBOARD + RED YARN) ---
-
-@dp.callback_query(F.data == "menu_notebook")
-@dp.message(Command("notebook"))
-async def show_notebook(event: types.CallbackQuery | types.Message):
-    user_id = event.from_user.id
-    user = await db.get_or_create_user(user_id)
-    case = await db.get_case(user.get("current_case_id"))
-
-    if not case:
-        msg = "No active investigation found. Send /start to begin a new case!"
-        if isinstance(event, types.CallbackQuery):
-            await event.answer(msg, show_alert=True)
-        else:
-            await event.answer(msg)
-        return
-
-    clues_list = "\n".join([f"• {c['text']}" for c in case.get("found_clues", [])]) or "_No documented clues yet._"
-    suspects_list = "\n".join([f"👤 *{s['name']}* ({s['role']})" for s in case.get("suspects", [])])
-
-    caption = (
-        f"📌 *EVIDENCE CORKBOARD & CASE DOSSIER: {case['title']}*\n"
-        f"📅 *Incident Time:* {case.get('incident_date')}\n\n"
-        f"👥 *Suspects Pinned to Board:*\n{suspects_list}\n\n"
-        f"🧶 *Evidence Connected by Red String:*\n{clues_list}\n\n"
-        f"🧠 *Deduction Points Remaining:* `{user.get('deduction_points', 5)}`"
-    )
-
-    suspect_names = ", ".join([s['name'] for s in case.get('suspects', [])])
-    evidence_board_url = ai.generate_image_url(f"suspects: {suspect_names}", case.get("theme", "victorian"), mode="evidence_board")
-
-    builder = get_persistent_nav_builder()
-    chat_id = event.message.chat.id if isinstance(event, types.CallbackQuery) else event.chat.id
-
-    try:
-        await bot.send_photo(chat_id=chat_id, photo=evidence_board_url, caption=caption, reply_markup=builder.as_markup(), parse_mode="Markdown")
-    except Exception:
-        if isinstance(event, types.CallbackQuery):
-            await event.message.answer(caption, reply_markup=builder.as_markup(), parse_mode="Markdown")
-        else:
-            await event.answer(caption, reply_markup=builder.as_markup(), parse_mode="Markdown")
-
-    if isinstance(event, types.CallbackQuery):
-        await event.answer()
-
-@dp.callback_query(F.data == "action_hint")
-@dp.message(Command("hint"))
-async def give_hint(event: types.CallbackQuery | types.Message):
-    user_id = event.from_user.id
-    user = await db.get_or_create_user(user_id)
-    lang = user.get("language", "en")
-    points = user.get("deduction_points", 0)
-
-    if points < 1:
-        msg = "❌ You don't have enough deduction points (🧠)!"
-        if isinstance(event, types.CallbackQuery):
-            await event.answer(msg, show_alert=True)
-        else:
-            await event.answer(msg)
-        return
-
-    case = await db.get_case(user.get("current_case_id"))
-    if not case:
-        return
-
-    await db.update_user_record(user_id, inc_fields={"deduction_points": -1})
-    hint = await ai.get_ai_hint(case, lang)
-    text = f"🧠 *Detective's Intuition:*\n_{hint}_\n\n*(Points Remaining: {points - 1} 🧠)*"
-
-    if isinstance(event, types.CallbackQuery):
-        await event.message.answer(text, parse_mode="Markdown")
-        await event.answer()
-    else:
-        await event.answer(text, parse_mode="Markdown")
-
-# --- ACCUSATION & 'THE CALL' BROADSHEET NEWSPAPER VERDICT ---
-
-@dp.callback_query(F.data == "menu_accuse")
-@dp.message(Command("accuse"))
-async def accuse_menu(event: types.CallbackQuery | types.Message):
-    user_id = event.from_user.id
-    user = await db.get_or_create_user(user_id)
-    case = await db.get_case(user.get("current_case_id"))
-    if not case:
-        return
-
-    builder = InlineKeyboardBuilder()
-    for s in case.get("suspects", []):
-        builder.button(text=f"⚖️ Issue Warrant for {s['name']}", callback_data=f"finalaccuse_{s['id']}")
-
-    builder.attach(get_persistent_nav_builder())
-    builder.adjust(1)
-
-    text = "⚖️ *PROSECUTOR'S DESK*\nReview the timeline, evidence corkboard, and contradictions. Who committed this murder?"
-    if isinstance(event, types.CallbackQuery):
-        await event.message.answer(text, reply_markup=builder.as_markup(), parse_mode="Markdown")
-        await event.answer()
-    else:
-        await event.answer(text, reply_markup=builder.as_markup(), parse_mode="Markdown")
-
-@dp.callback_query(F.data.startswith("finalaccuse_"))
-async def evaluate_accusation(call: types.CallbackQuery):
-    suspect_id = call.data.replace("finalaccuse_", "")
-    user = await db.get_or_create_user(call.from_user.id)
-    case = await db.get_case(user.get("current_case_id"))
-
-    if not case:
-        return
-
-    is_correct = (case.get("solution", {}).get("culprit_id") == suspect_id)
-    summary = case.get("solution", {}).get("summary", "Investigation concluded.")
-
-    await db.update_user_record(call.from_user.id, set_fields={"current_case_id": None})
-    active_interrogations.pop(call.from_user.id, None)
-
-    if is_correct:
-        await db.update_user_record(call.from_user.id, inc_fields={"rank.xp": 75, "deduction_points": 3, "stats.solved": 1})
-        headline = case.get("newspaper_headline", "MURDERER BROUGHT TO JUSTICE").upper()
-        result_title = "🏆 *CASE CRACKED! MASTER DEDUCTION!*"
-        news_lead = "JUSTICE DELIVERED BEHIND BARS."
-    else:
-        await db.update_user_record(call.from_user.id, inc_fields={"stats.failed": 1})
-        headline = "SHADOW KILLER ELUDES SCOTLAND YARD".upper()
-        result_title = "❌ *WRONGFUL ARREST! CASE COLD.*"
-        news_lead = "SCOTLAND YARD BAFFLED AS CULPRIT ESCAPES."
-
-    # Send Result Text
-    await call.message.answer(f"{result_title}\n\n_{summary}_", parse_mode="Markdown")
-
-    # Send 'The Call' Broadsheet Newspaper Front Page
-    newspaper_caption = (
-        f"🗞️ *THE DAILY CALL — SPECIAL INQUEST EDITION*\n\n"
-        f"📰 *HEADLINE:* **{headline}**\n\n"
-        f"🖋️ *{news_lead}*\n"
-        f"_{summary}_\n\n"
-        f"⚖️ *Investigation File Closed.* Send /start to accept your next mystery dossier!"
-    )
-
-    newspaper_url = ai.generate_image_url(headline, case.get("theme", "victorian"), mode="newspaper")
-
-    try:
-        await bot.send_photo(chat_id=call.message.chat.id, photo=newspaper_url, caption=newspaper_caption, parse_mode="Markdown")
-    except Exception:
-        await call.message.answer(newspaper_caption, parse_mode="Markdown")
-
-    await call.answer()
-
-# --- SANDBOX CHAT: CUSTOM ROOM EXPLORATION & INTERROGATION ---
+# ---------- sandbox: free text goes to interrogation or exploration ----------
 
 @dp.message()
 async def sandbox_message_handler(message: types.Message):
-    if message.text.startswith("/"):
+    if not message.text or message.text.startswith("/"):
         return
 
-    user = await db.get_or_create_user(message.from_user.id)
-    lang = user.get("language", "en")
-    case = await db.get_case(user.get("current_case_id"))
-
+    user, case = await load_context(message.from_user)
+    chat_id = message.chat.id
     if not case:
-        await message.answer("No active inquiry underway. Send /start to begin a new case!")
+        await no_case(chat_id)
         return
 
-    interrogating_suspect_id = active_interrogations.get(message.from_user.id)
-    builder = get_persistent_nav_builder()
+    lang = user.get("language", "en")
+    user_id = message.from_user.id
 
-    if interrogating_suspect_id:
-        suspect = next((s for s in case.get("suspects", []) if s["id"] == interrogating_suspect_id), None)
+    suspect_id = active_interrogations.get(user_id)
+    if suspect_id:
+        suspect = next((s for s in case.get("suspects", []) if s["id"] == suspect_id), None)
         if suspect:
-            response = await ai.interrogate_suspect_ai(case, suspect, message.text, lang)
-            await message.answer(f"🗣️ *{suspect['name']}:*\n{response}", reply_markup=builder.as_markup(), parse_mode="Markdown")
+            log = interrogation_logs.setdefault((user_id, suspect_id), [])
+            known = [c["text"] for c in case.get("found_clues", [])]
+            await bot.send_chat_action(chat_id, "typing")
+            response = await ai.interrogate_suspect_ai(case, suspect, message.text, lang, log, known)
+            log.append({"q": message.text, "a": response})
+            del log[:-10]
+            await send_text(chat_id, f"🗣️ *{suspect['name']}:*\n{response}", back_kb())
             return
 
-    loc_id = case.get("current_location_id")
-    loc = next((l for l in case.get("locations", []) if l["id"] == loc_id), case["locations"][0])
+    loc = current_location(case)
+    idx = match_clue(message.text, loc.get("clues", []))
+    if idx is not None:
+        text = await reveal_clue(case, loc, idx)
+    else:
+        text = f"🔍 *Physical Investigation:*\n{ai.no_clue_reply(message.text)}"
+    await send_text(chat_id, text, back_kb())
 
-    finding = await ai.judge_custom_action(case, loc["name"], message.text, lang)
-    await message.answer(f"🔍 *Physical Investigation:*\n{finding}", reply_markup=builder.as_markup(), parse_mode="Markdown")
 
-# --- HEARTBEAT & DATABASE INITIALIZATION ---
+# ---------- heartbeat & startup ----------
 
 async def handle_ping(request):
     return web.Response(text="Detective Headquarters Server Online & Running!")
 
+
 async def main():
     print("🚀 Detective Headquarters Bot starting up...", flush=True)
 
-    # 1. Initialize Neon PostgreSQL
     await db.init_db()
 
-    # 2. Heartbeat Web Server
     app = web.Application()
     app.router.add_get("/", handle_ping)
     runner = web.AppRunner(app)
     await runner.setup()
-    port = int(os.getenv("PORT", 8080))
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
+    port = int(os.getenv("PORT", "8080"))
+    await web.TCPSite(runner, "0.0.0.0", port).start()
     print(f"🌐 Heartbeat server active on port {port}", flush=True)
 
-    # 3. Telegram Polling
     await bot.delete_webhook(drop_pending_updates=True)
-    print("🤖 Telegram Polling active. Ready for Inspector inquiries.", flush=True)
+    print("🤖 Telegram polling active. Ready for Inspector inquiries.", flush=True)
     await dp.start_polling(bot)
+
 
 if __name__ == "__main__":
     asyncio.run(main())
