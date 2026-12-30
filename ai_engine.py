@@ -2,185 +2,153 @@ import os
 import json
 import random
 import urllib.parse
+import asyncio
 from groq import AsyncGroq
+import google.generativeai as genai
 
+# Setup Google Gemini
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+if GEMINI_API_KEY:
+    genai.configure(api_key=GEMINI_API_KEY)
+    gemini_model = genai.GenerativeModel("gemini-1.5-flash")
+else:
+    gemini_model = None
+
+# Setup Groq as backup
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 groq_client = AsyncGroq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
-# Cascade list of free Groq models to ensure 100% availability
-CANDIDATE_MODELS = [
-    "llama-3.1-8b-instant",
-    "llama3-8b-8192",
-    "llama3-70b-8192",
-    "mixtral-8x7b-32768",
-    "gemma2-9b-it"
-]
+GROQ_MODELS = ["llama-3.1-8b-instant", "llama3-8b-8192", "mixtral-8x7b-32768"]
 
 THEME_STYLES = {
-    "victorian": "1890s Victorian London noir, dark gaslamp cobblestone street, gritty vintage illustration, dramatic lighting, no text, no watermark",
-    "cyberpunk": "Cyberpunk neon dark alley, rain reflection, holographic signs, highly detailed concept art, no text, no watermark",
-    "true_crime": "Cinematic modern crime scene, forensic atmosphere, dramatic shadows, documentary photography, no text, no watermark",
-    "fantasy": "Dark medieval gothic fantasy chamber, ancient grimoire, candlelight, mysterious alchemy, no text, no watermark",
-    "horror": "1920s Lovecraftian cosmic horror, eerie dark mist, ominous architecture, dark watercolor, no text, no watermark",
-    "scifi": "Abandoned deep space station corridor, flickering red warning lights, realistic sci-fi, no text, no watermark"
+    "victorian": "1890s Victorian London noir, dark gaslamp cobblestone street, gritty vintage illustration, dramatic lighting",
+    "cyberpunk": "Cyberpunk 2099 neon dark rain-slicked city, holographic signs, highly detailed concept art",
+    "true_crime": "Cinematic modern crime scene, forensic atmosphere, dramatic shadows, authentic photography",
+    "fantasy": "Dark medieval gothic fantasy chamber, ancient grimoire, candlelight, mysterious alchemy",
+    "horror": "1920s Lovecraftian cosmic horror, eerie dark mist, ominous architecture, dark watercolor",
+    "scifi": "Abandoned deep space station corridor, flickering red warning lights, realistic sci-fi"
 }
 
-def generate_image_url(prompt: str, theme: str = "victorian", is_newspaper: bool = False) -> str:
+def generate_image_url(prompt: str, theme: str = "victorian", mode: str = "scene") -> str:
     seed = random.randint(1000, 999999)
-    if is_newspaper:
-        full_prompt = f"Authentic vintage front page newspaper clipping from 1888, dramatic antique headline print, aged yellowed parchment, historical crime archives photo"
-        encoded = urllib.parse.quote(full_prompt)
-        return f"https://image.pollinations.ai/prompt/{encoded}?width=800&height=500&model=turbo&nologo=true&enhance=false&seed={seed}"
-    else:
-        style = THEME_STYLES.get(theme, "noir mystery illustration, no watermark")
-        full_prompt = f"{prompt}, {style}"
-        encoded = urllib.parse.quote(full_prompt)
-        return f"https://image.pollinations.ai/prompt/{encoded}?width=800&height=500&model=turbo&nologo=true&enhance=false&seed={seed}"
-
-# High quality real-world fallback case (Jack the Ripper / Whitechapel 1888)
-DEFAULT_REAL_CASE = {
-    "title": "The Whitechapel Enigma",
-    "introduction": "London, Autumn of 1888. A dense yellow fog clings to the cobblestones of Miller's Court. Scotland Yard has reached an impasse.",
-    "is_real_case": True,
-    "historical_context": {
-        "real_name": "The Autumn of Terror (Whitechapel Murders)",
-        "year_and_place": "London, England — 1888",
-        "factual_synopsis": "Between August and November 1888, an unidentified serial killer known as Jack the Ripper terrorized the Whitechapel district of London. The case remains one of history's most studied unsolved cold cases.",
-        "newspaper_headline": "THE MORNING CHRONICLE: TERROR IN WHITECHAPEL"
-    },
-    "locations": [
-        {
-            "id": "loc_1",
-            "name": "Miller's Court (Crime Scene)",
-            "description": "A dismal, narrow court off Dorset Street. The gas lamp flickers weakly against blood-stained brickwork.",
-            "image_prompt": "Victorian London narrow foggy cobblestone alleyway, gas lamp, dark gritty 1888 street",
-            "inspections": [
-                {"button_text": "Examine Cobblestone Pavement", "clue": "An apron fragment stained with red pigment and surgical chalk."},
-                {"button_text": "Inspect the Gas Lamp Post", "clue": "Faint chalk markings resembling an esoteric compass symbol."}
-            ]
-        },
-        {
-            "id": "loc_2",
-            "name": "Dr. Gull's Private Dispensary",
-            "description": "Glass jars filled with amber tinctures line the shelves. A surgical tray sits half-covered with velvet cloth.",
-            "image_prompt": "Victorian apothecary and surgical study, bottles, instruments, dark moody atmosphere",
-            "inspections": [
-                {"button_text": "Search the Surgical Tray", "clue": "An amputating knife made of fine Sheffield steel with a notched blade."},
-                {"button_text": "Check the Patient Ledger", "clue": "Several pages from late October have been neatly sliced out with a scalpel."}
-            ]
-        },
-        {
-            "id": "loc_3",
-            "name": "The Ten Bells Pub",
-            "description": "The smell of cheap gin and pipe smoke fills the air. Weary dockworkers speak in hushed whispers.",
-            "image_prompt": "Victorian tavern interior, dim candle lights, patrons in vintage coats, smoky pub",
-            "inspections": [
-                {"button_text": "Question Tavern Keep", "clue": "Witness recalls a tall gentleman in a dark Inverness cape leaving around midnight."}
-            ]
-        }
-    ],
-    "suspects": [
-        {
-            "id": "suspect_1",
-            "name": "Dr. Francis Tumblety",
-            "role": "Eccentric Herb Doctor",
-            "personality": "Arrogant, hostile when questioned, clutches an ebony walking cane.",
-            "alibi": "Claims he was lodging at a boarding house near the Strand all night.",
-            "is_guilty": True,
-            "motive": "Obsessed with anatomical specimens and harbored deep resentment toward Whitechapel locals."
-        },
-        {
-            "id": "suspect_2",
-            "name": "Montague Druitt",
-            "role": "Barrister & Teacher",
-            "personality": "Pale, nervous, speaks in hurried anxious whispers.",
-            "alibi": "Was playing cricket in Blackheath that afternoon.",
-            "is_guilty": False,
-            "motive": "None"
-        }
-    ],
-    "solution": {
-        "culprit_id": "suspect_1",
-        "summary": "Dr. Tumblety used his medical credentials and disguise to move unnoticed through Whitechapel, matching the anatomical precision of the crimes."
-    }
-}
-
-async def call_groq_safe(messages: list, response_format_json: bool = True) -> str:
-    if not groq_client:
-        return ""
     
-    for model_name in CANDIDATE_MODELS:
+    if mode == "newspaper":
+        full_prompt = f"Vintage yellowed newspaper front page clipping from {prompt}, authentic headline print, aged archival paper, historic crime photograph, masterpiece, highly detailed, photorealistic"
+    elif mode == "portrait":
+        full_prompt = f"Photorealistic gritty character portrait of a {prompt}, atmospheric dramatic lighting, highly detailed face, authentic period clothing, cinematic composition"
+    elif mode == "evidence_board":
+        # The visual corkboard with red yarn and pins
+        full_prompt = f"Detective investigation corkboard wall, pinned polaroid photos of suspects, red yarn string connecting evidence notes pushpins, handwritten case index cards, forensic timeline map, dramatic noir detective office shadows, 8k quality masterpiece"
+    else:
+        style = THEME_STYLES.get(theme, "cinematic detective scene")
+        full_prompt = f"{prompt}, {style}, highly detailed, wide shot, atmospheric environment"
+
+    encoded = urllib.parse.quote(full_prompt)
+    # Strictly configured parameters to eliminate watermarks, logos, and placeholders
+    return f"https://image.pollinations.ai/prompt/{encoded}?width=900&height=550&model=turbo&nologo=true&enhance=false&seed={seed}"
+
+async def call_ai(prompt: str, response_format_json: bool = True) -> str:
+    """Uses Gemini 1.5 Flash as primary engine, falls back to Groq if needed."""
+    # 1. Primary: Gemini 1.5 Flash
+    if gemini_model:
         try:
-            kwargs = {
-                "model": model_name,
-                "messages": messages,
-                "temperature": 0.7,
-            }
+            loop = asyncio.get_event_loop()
+            kwargs = {}
             if response_format_json:
-                kwargs["response_format"] = {"type": "json_object"}
+                kwargs["generation_config"] = {"response_mime_type": "application/json"}
             
-            resp = await groq_client.chat.completions.create(**kwargs)
-            return resp.choices[0].message.content
+            res = await loop.run_in_executor(None, lambda: gemini_model.generate_content(prompt, **kwargs))
+            if res and res.text:
+                return res.text
         except Exception as e:
-            # Try next available model in cascade
-            print(f"⚠️ Model {model_name} failed ({e}), trying next candidate...", flush=True)
-            continue
+            print(f"⚠️ Gemini error ({e}), switching to Groq backup...", flush=True)
+
+    # 2. Backup: Groq Cascade
+    if groq_client:
+        for model in GROQ_MODELS:
+            try:
+                kwargs = {
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.7,
+                }
+                if response_format_json:
+                    kwargs["response_format"] = {"type": "json_object"}
+                resp = await groq_client.chat.completions.create(**kwargs)
+                return resp.choices[0].message.content
+            except Exception:
+                continue
     return ""
 
-async def generate_case_dossier(theme: str, mode: str, language: str, rank_level: int) -> dict:
+async def generate_deep_case(theme: str, mode: str, language: str, search_query: str = None) -> dict:
     is_real = (mode == "real_life")
-    
-    sys_prompt = f"""You are a master interactive mystery game designer.
-Generate a structured, thrilling detective case in JSON format.
+    topic_instruction = f"Search Query / Historical Era: {search_query}" if search_query else "Authentic verified historical cold case"
+
+    sys_prompt = f"""You are a master historical mystery architect designing a deep, immersive 30-minute investigation.
 Language: {language}
 Theme: {theme}
-Is Real Historical Case: {is_real}
-Difficulty: Level {rank_level}
+Is Real Historical Crime: {is_real}
+Focus: {topic_instruction}
 
-CRITICAL RULES:
-- If 'Is Real Historical Case' is true: Adapt a renowned historical cold case or real crime (e.g. Jack the Ripper, Mary Celeste, Black Dahlia, DB Cooper, Lindbergh kidnapping, Green River, Lizzie Borden). You MUST fill out the 'historical_context' with real facts, actual year, place, and the original vintage newspaper headline.
-- Generate at least 3 distinct locations to investigate.
-- Generate at least 2 distinct suspects.
-- Output ONLY pure JSON. No markdown backticks.
+RULES FOR AUTHENTICITY & DEPTH:
+1. If Real Case: You MUST choose an authentic, verified real-world criminal case (e.g. from {search_query if search_query else 'history'}). Use the REAL victim names, REAL date, REAL crime scene location, and REAL suspects.
+2. The case MUST feature:
+   - A chronological TIMELINE of events (Time of death, when victim was last seen, when suspects were spotted).
+   - EXACT Coroner / Autopsy findings (cause of death, physical marks, estimated time of death).
+   - 4 to 5 distinct, interconnected locations (1. Crime Scene, 2. Morgue/Coroner Lab, 3. Suspect 1's Home/Office, 4. Witness/Alibi spot like Tavern/Depot, 5. Police Records).
+   - At least 3 detailed suspects with distinct genders ('male' or 'female'), physical descriptions, hidden motives, and ALIBIS THAT CAN BE DISPROVEN through evidence.
+   - For real cases: Detailed historical context and an authentic newspaper headline for the final epilogue.
 
-JSON SCHEMA:
+Output ONLY valid JSON:
 {{
   "title": "Case Title",
-  "introduction": "Atmospheric introduction to the crime scene.",
+  "incident_date": "Exact Date & Time (e.g., October 12, 1998 — 11:20 PM)",
+  "incident_summary": "Rich atmospheric summary setting up the crime.",
   "is_real_case": {str(is_real).lower()},
   "historical_context": {{
-    "real_name": "True Historical Case Name",
-    "year_and_place": "Year and Location",
-    "factual_synopsis": "Factual explanation of the real event.",
-    "newspaper_headline": "HISTORICAL GAZETTE: HEADLINE"
+    "real_case_name": "Official Real-Life Case Name",
+    "year_and_place": "City, Country, Year",
+    "factual_synopsis": "3-4 sentences explaining the real-world historical facts, investigation, and actual trial outcome.",
+    "newspaper_headline": "HISTORICAL GAZETTE: HEADLINE IN BOLD CAPITALS",
+    "newspaper_year": "1998"
   }} if {str(is_real).lower()} else null,
+  "coroner_report": "Coroner's official autopsy notes and estimated time of death.",
   "locations": [
     {{
       "id": "loc_1",
-      "name": "Location Name",
-      "description": "Atmospheric setting description.",
-      "image_prompt": "Scene visual prompt for image generation",
-      "inspections": [
-        {{"button_text": "Examine Desk", "clue": "Found a torn letter"}},
-        {{"button_text": "Inspect Wardrobe", "clue": "Found muddy boots"}}
+      "name": "Location 1 (Crime Scene)",
+      "description": "Atmospheric description of the scene.",
+      "image_prompt": "Visual prompt of the crime scene room/area",
+      "clues": [
+        {{"target": "Inspect Writing Desk", "finding": "A torn handwritten receipt stamped with a 10:45 PM timestamp."}},
+        {{"target": "Examine the Window Frame", "finding": "Scratches from a crowbar forced from the outside."}}
       ]
     }},
     {{
       "id": "loc_2",
-      "name": "Second Location",
-      "description": "Atmospheric description.",
-      "image_prompt": "Visual prompt for second location",
-      "inspections": [
-        {{"button_text": "Check Bookshelf", "clue": "Found a hidden key"}}
+      "name": "Location 2 (The City Morgue)",
+      "description": "Cold marble tables under harsh light.",
+      "image_prompt": "Forensic morgue examination room, cold medical atmosphere",
+      "clues": [
+        {{"target": "Review Toxicology Report", "finding": "Traces of industrial solvent detected in the bloodstream."}}
       ]
     }},
     {{
       "id": "loc_3",
-      "name": "Third Location",
-      "description": "Atmospheric description of 3rd place.",
-      "image_prompt": "Visual prompt for third location",
-      "inspections": [
-        {{"button_text": "Search Crate", "clue": "Found bloodied signet ring"}}
+      "name": "Location 3 (Suspect A's Workshop)",
+      "description": "Tools and ledgers scattered across workbenches.",
+      "image_prompt": "Cluttered workshop interior with tools and oil lamps",
+      "clues": [
+        {{"target": "Search Metal Cabinet", "finding": "A ledger showing massive unpaid debts due on the night of the murder."}}
+      ]
+    }},
+    {{
+      "id": "loc_4",
+      "name": "Location 4 (The Old Wharf Tavern)",
+      "description": "Smoky tavern frequented by night workers.",
+      "image_prompt": "Atmospheric vintage tavern interior with dim lighting",
+      "clues": [
+        {{"target": "Question the Bartender", "finding": "Bartender swears the suspect left abruptly at 10:15 PM, contradicting their alibi."}}
       ]
     }}
   ],
@@ -188,80 +156,81 @@ JSON SCHEMA:
     {{
       "id": "suspect_1",
       "name": "Suspect Name",
+      "gender": "male",
       "role": "Role / Relationship",
-      "personality": "Mannerisms and voice tone",
-      "alibi": "Their claim",
+      "appearance": "45-year old man, sharp eyes, weathered overcoat",
+      "personality": "Defensive, speaks curtly, avoids eye contact",
+      "hidden_alibi": "Claims they were drinking at the tavern until midnight.",
       "is_guilty": true,
-      "motive": "Hidden motive"
+      "contradiction": "The bartender confirms they left at 10:15 PM, giving them ample time to reach the crime scene.",
+      "motive": "Facing bankruptcy due to debts found in their workshop ledger."
     }},
     {{
       "id": "suspect_2",
-      "name": "Second Suspect",
-      "role": "Role",
-      "personality": "Tone",
-      "alibi": "Alibi",
+      "name": "Second Suspect Name",
+      "gender": "female",
+      "role": "Role / Witness",
+      "appearance": "30-year old woman with anxious posture and silver jewelry",
+      "personality": "Nervous and cooperative",
+      "hidden_alibi": "Was at home with family.",
       "is_guilty": false,
+      "contradiction": "None",
       "motive": "None"
     }}
   ],
   "solution": {{
     "culprit_id": "suspect_1",
-    "summary": "Full revelation explaining how the detective cracked the mystery."
+    "summary": "Full master deduction explaining how the physical evidence and the bartender's contradiction trapped the killer."
   }}
 }}"""
 
-    result_raw = await call_groq_safe([{"role": "system", "content": sys_prompt}], response_format_json=True)
-    if result_raw:
+    raw = await call_ai(sys_prompt, response_format_json=True)
+    if raw:
         try:
-            data = json.loads(result_raw)
-            if "locations" in data and len(data["locations"]) >= 2 and "suspects" in data:
-                return data
+            # Clean possible markdown wrapping
+            cleaned = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+            return json.loads(cleaned)
         except Exception as e:
-            print(f"❌ JSON Parse error: {e}", flush=True)
+            print(f"❌ JSON parse error: {e}", flush=True)
+    return None
 
-    # Use rich default if generation fails
-    return DEFAULT_REAL_CASE
-
-async def judge_custom_investigation(case_data: dict, current_loc_name: str, user_action: str, language: str) -> str:
-    """Evaluates arbitrary user text search like 'look under carpet' or 'smash the clock'."""
-    prompt = f"""You are the Game Master in a detective RPG.
-Current Scene: {current_loc_name}
+async def judge_custom_action(case_data: dict, loc_name: str, action: str, language: str) -> str:
+    prompt = f"""You are the Game Master in a serious detective RPG.
+Location: {loc_name}
 Case: {case_data.get('title')}
-Detective's Action: "{user_action}"
+Detective's Custom Action: "{action}"
 Language: {language}
 
-Evaluate what the detective discovers based on this realistic action.
-If it's clever or examines something relevant, reveal an atmospheric detail or subtle clue.
-If they search somewhere empty, describe what they find realistically (dust, empty drawer, cobwebs).
-Keep response to 2 sentences. Include actions in *asterisks*."""
+Evaluate what the detective discovers realistically.
+Keep it under 3 sentences. Include physical actions in *asterisks*."""
 
-    resp = await call_groq_safe([{"role": "system", "content": prompt}], response_format_json=False)
-    return resp or "*You search carefully, but find nothing of immediate significance.*"
+    resp = await call_ai(prompt, response_format_json=False)
+    return resp or "*You search meticulously, but find no immediate physical evidence here.*"
 
-async def npc_dialogue_response(case_data: dict, npc_name: str, user_message: str, language: str) -> str:
-    suspect_info = next((s for s in case_data.get("suspects", []) if s["name"].lower() == npc_name.lower()), None)
-    
-    context = f"""You are roleplaying as {npc_name} in a {case_data.get('theme', 'mystery')} investigation.
-Role: {suspect_info.get('role', 'Witness') if suspect_info else 'Witness'}
-Personality: {suspect_info.get('personality', 'Reserved') if suspect_info else 'Neutral'}
-Guilty: {suspect_info.get('is_guilty', False) if suspect_info else False}
+async def interrogate_suspect_ai(case_data: dict, suspect: dict, question: str, language: str) -> str:
+    prompt = f"""You are roleplaying as {suspect['name']} ({suspect.get('gender', 'unknown')}, {suspect.get('role')}) in a serious detective mystery.
+Personality: {suspect.get('personality')}
+Guilty: {suspect.get('is_guilty')}
+Your Secret Alibi: {suspect.get('hidden_alibi')}
+Contradiction you are hiding: {suspect.get('contradiction')}
 Language: {language}
+Detective's Question: "{question}"
 
-Answer the detective realistically in character. Keep it under 3 sentences. Include physical gestures in *asterisks*."""
+CRITICAL:
+- If asked where you were, deliver your secret alibi convincingly.
+- If guilty, lie or act defensive unless the detective specifically presents the exact contradiction.
+- Keep response under 3 sentences. Include physical gestures in *asterisks*."""
 
-    resp = await call_groq_safe([
-        {"role": "system", "content": context},
-        {"role": "user", "content": user_message}
-    ], response_format_json=False)
-    return resp or "*Glances away nervously, refusing to answer.*"
+    resp = await call_ai(prompt, response_format_json=False)
+    return resp or "*Maintains a stony silence, refusing to answer your question.*"
 
 async def get_ai_hint(case_data: dict, language: str) -> str:
-    prompt = f"""You are the Detective's inner intuition. 
+    prompt = f"""You are the Detective's intuition.
 Case: {case_data.get('title')}
-Guilty Culprit: {case_data.get('solution', {}).get('culprit_id')}
+Solution Culprit: {case_data.get('solution', {}).get('culprit_id')}
 Language: {language}
 
-Provide a clever, atmospheric one-sentence deduction hint pointing toward the true discrepancy without naming the killer outright."""
+Provide a subtle, atmospheric one-sentence deduction hint pointing the detective to cross-examine timelines or specific physical clues without giving the answer away."""
 
-    resp = await call_groq_safe([{"role": "system", "content": prompt}], response_format_json=False)
-    return resp or "Cross-reference the alibis with the physical evidence found at the crime scene."
+    resp = await call_ai(prompt, response_format_json=False)
+    return resp or "Cross-reference the timestamps on the physical evidence with the suspects' alibis."
