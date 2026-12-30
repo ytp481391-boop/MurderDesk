@@ -48,86 +48,118 @@ def extract_json_safely(raw_text: str) -> dict:
     except Exception:
         return None
 
-# --- DUAL AUTH GEMINI REST CLIENT ---
+# --- DUAL-MODE GEMINI REST CLIENT ---
 
 async def call_gemini_raw(prompt: str) -> tuple[bool, str]:
     if not GEMINI_API_KEY:
-        return False, "GEMINI_API_KEY is empty in Render settings."
+        return False, "GEMINI_API_KEY is empty in Render."
 
-    headers = {
-        "Content-Type": "application/json",
-        "x-goog-api-key": GEMINI_API_KEY
-    }
     if GEMINI_API_KEY.startswith("AQ."):
-        headers["Authorization"] = f"Bearer {GEMINI_API_KEY}"
-
-    endpoints = [
-        f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={GEMINI_API_KEY}",
-        f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={GEMINI_API_KEY}",
-        f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash-latest:generateContent?key={GEMINI_API_KEY}"
-    ]
-
-    last_error = ""
-    for url in endpoints:
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.8}
+        # Modern Bearer OAuth Header
+        url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent"
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {GEMINI_API_KEY}"
         }
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.post(url, headers=headers, json=payload, timeout=15) as resp:
-                    resp_text = await resp.text()
-                    if resp.status == 200:
-                        data = json.loads(resp_text)
-                        return True, data["candidates"][0]["content"]["parts"][0]["text"]
-                    else:
-                        last_error = f"HTTP {resp.status}: {resp_text[:140]}"
-        except Exception as e:
-            last_error = str(e)
-            
-    return False, last_error
+    else:
+        # Standard API Key
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={GEMINI_API_KEY}"
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": GEMINI_API_KEY
+        }
 
-# --- GROQ REST CLIENT ---
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.8}
+    }
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, headers=headers, json=payload, timeout=15) as resp:
+                resp_text = await resp.text()
+                if resp.status == 200:
+                    data = json.loads(resp_text)
+                    return True, data["candidates"][0]["content"]["parts"][0]["text"]
+                else:
+                    return False, f"HTTP {resp.status}: {resp_text[:140]}"
+    except Exception as e:
+        return False, str(e)
+
+# --- GROQ DYNAMIC AUTODISCOVERY CLIENT ---
+
+cached_groq_model = None
+
+async def get_active_groq_model() -> str:
+    global cached_groq_model
+    if cached_groq_model:
+        return cached_groq_model
+
+    if not GROQ_API_KEY:
+        return "llama-3.1-8b-instant"
+
+    url = "https://api.groq.com/openai/v1/models"
+    headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, headers=headers, timeout=10) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    model_ids = [m["id"] for m in data.get("data", [])]
+                    # Select best available model from account
+                    for pref in ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "llama3-70b-8192", "mixtral-8x7b-32768"]:
+                        if pref in model_ids:
+                            cached_groq_model = pref
+                            print(f"✅ Discovered Active Groq Model: {cached_groq_model}", flush=True)
+                            return cached_groq_model
+                    if model_ids:
+                        cached_groq_model = model_ids[0]
+                        return cached_groq_model
+    except Exception:
+        pass
+
+    cached_groq_model = "llama-3.1-8b-instant"
+    return cached_groq_model
 
 async def call_groq_raw(prompt: str) -> tuple[bool, str]:
     if not GROQ_API_KEY:
-        return False, "GROQ_API_KEY is empty in Render settings."
+        return False, "GROQ_API_KEY is empty in Render."
 
+    model = await get_active_groq_model()
     url = "https://api.groq.com/openai/v1/chat/completions"
     headers = {
         "Authorization": f"Bearer {GROQ_API_KEY}",
         "Content-Type": "application/json"
     }
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.8
+    }
 
-    models = ["llama-3.1-8b-instant", "llama3-70b-8192", "mixtral-8x7b-32768"]
-    last_error = ""
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, headers=headers, json=payload, timeout=15) as resp:
+                resp_text = await resp.text()
+                if resp.status == 200:
+                    data = json.loads(resp_text)
+                    return True, data["choices"][0]["message"]["content"]
+                else:
+                    return False, f"HTTP {resp.status} ({model}): {resp_text[:120]}"
+    except Exception as e:
+        return False, str(e)
 
-    for model in models:
-        payload = {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.8
-        }
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.post(url, headers=headers, json=payload, timeout=15) as resp:
-                    resp_text = await resp.text()
-                    if resp.status == 200:
-                        data = json.loads(resp_text)
-                        return True, data["choices"][0]["message"]["content"]
-                    else:
-                        last_error = f"HTTP {resp.status}: {resp_text[:140]}"
-        except Exception as e:
-            last_error = str(e)
-            
-    return False, last_error
+# --- UNIFIED AI CALLER ---
 
 async def call_ai(prompt: str) -> str:
-    ok, res = await call_gemini_raw(prompt)
-    if ok:
-        return res
+    # 1. Try Groq (verified active)
     ok, res = await call_groq_raw(prompt)
-    if ok:
+    if ok and res:
+        return res
+    # 2. Try Gemini
+    ok, res = await call_gemini_raw(prompt)
+    if ok and res:
         return res
     return ""
 
@@ -136,20 +168,20 @@ async def call_ai(prompt: str) -> str:
 async def run_diagnostics(mongo_status: bool) -> dict:
     results = {}
 
-    # Test Gemini
+    # 1. Test Groq
     t0 = time.time()
-    ok_g, reply_g = await call_gemini_raw("Reply with 'OK'")
-    results["gemini"] = {"ok": ok_g, "latency": round(time.time() - t0, 2), "reply": reply_g}
-
-    # Test Groq
-    t0 = time.time()
-    ok_gr, reply_gr = await call_groq_raw("Reply with 'OK'")
+    ok_gr, reply_gr = await call_groq_raw("Reply with 'ONLINE'")
     results["groq"] = {"ok": ok_gr, "latency": round(time.time() - t0, 2), "reply": reply_gr}
 
-    # MongoDB
+    # 2. Test Gemini
+    t0 = time.time()
+    ok_g, reply_g = await call_gemini_raw("Reply with 'ONLINE'")
+    results["gemini"] = {"ok": ok_g, "latency": round(time.time() - t0, 2), "reply": reply_g}
+
+    # 3. Database
     results["mongodb"] = {"ok": mongo_status}
 
-    # Image CDN
+    # 4. Image CDN
     t0 = time.time()
     try:
         async with aiohttp.ClientSession() as session:
