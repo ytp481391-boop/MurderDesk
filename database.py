@@ -6,32 +6,32 @@ MONGO_URI = os.getenv("MONGO_URI")
 client = None
 users_col = None
 cases_col = None
+mongo_available = False
 
 if MONGO_URI:
     try:
-        # tlsAllowInvalidCertificates=True fixes the Render-to-Atlas SSL handshake error
         client = MongoClient(
             MONGO_URI,
             tls=True,
             tlsAllowInvalidCertificates=True,
-            serverSelectionTimeoutMS=5000
+            serverSelectionTimeoutMS=1500
         )
+        client.admin.command('ping')
         db = client["detective_bot"]
         users_col = db["users"]
         cases_col = db["cases"]
-        print("✅ MongoDB Connected Successfully!", flush=True)
+        mongo_available = True
+        print("✅ MongoDB Connected & Verified!", flush=True)
     except Exception as e:
-        print(f"⚠️ MongoDB Connection Setup Warning: {e}", flush=True)
-        users_col = None
-        cases_col = None
+        print(f"⚡ MongoDB connection bypassed ({e}). Using ultra-fast in-memory fallback.", flush=True)
+        mongo_available = False
 
-# In-memory storage fallback so game never crashes
 local_users = {}
 local_cases = {}
 
 def get_or_create_user(user_id: int, username: str = "Detective"):
-    try:
-        if users_col is not None:
+    if mongo_available and users_col is not None:
+        try:
             user = users_col.find_one({"_id": user_id})
             if not user:
                 user = {
@@ -45,8 +45,8 @@ def get_or_create_user(user_id: int, username: str = "Detective"):
                 }
                 users_col.insert_one(user)
             return user
-    except Exception as e:
-        print(f"⚠️ MongoDB query failed, using memory: {e}", flush=True)
+        except Exception:
+            pass
 
     if user_id not in local_users:
         local_users[user_id] = {
@@ -61,39 +61,47 @@ def get_or_create_user(user_id: int, username: str = "Detective"):
     return local_users[user_id]
 
 def set_user_language(user_id: int, lang: str):
-    try:
-        if users_col is not None:
+    if mongo_available and users_col is not None:
+        try:
             users_col.update_one({"_id": user_id}, {"$set": {"language": lang}})
-    except Exception:
-        pass
+        except Exception:
+            pass
     if user_id in local_users:
         local_users[user_id]["language"] = lang
 
 def save_case(case_data: dict):
-    try:
-        if cases_col is not None:
+    if mongo_available and cases_col is not None:
+        try:
             cases_col.update_one({"_id": case_data["_id"]}, {"$set": case_data}, upsert=True)
-    except Exception:
-        pass
+        except Exception:
+            pass
     local_cases[case_data["_id"]] = case_data
 
 def get_case(case_id: str):
-    try:
-        if cases_col is not None:
+    if not case_id:
+        return None
+    if mongo_available and cases_col is not None:
+        try:
             c = cases_col.find_one({"_id": case_id})
             if c:
                 return c
-    except Exception:
-        pass
+        except Exception:
+            pass
     return local_cases.get(case_id)
 
 def update_user(user_id: int, update_dict: dict):
-    try:
-        if users_col is not None:
+    if mongo_available and users_col is not None:
+        try:
             users_col.update_one({"_id": user_id}, update_dict)
-    except Exception:
-        pass
+        except Exception:
+            pass
     if user_id in local_users:
-        # Simple memory update
         for k, v in update_dict.get("$set", {}).items():
             local_users[user_id][k] = v
+        for k, v in update_dict.get("$inc", {}).items():
+            keys = k.split(".")
+            if len(keys) == 1:
+                local_users[user_id][keys[0]] = local_users[user_id].get(keys[0], 0) + v
+            elif len(keys) == 2:
+                sub = local_users[user_id].setdefault(keys[0], {})
+                sub[keys[1]] = sub.get(keys[1], 0) + v
