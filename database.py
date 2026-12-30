@@ -23,7 +23,7 @@ if MONGO_URI:
         mongo_available = True
         print("✅ MongoDB Connected and Active!", flush=True)
     except Exception as e:
-        print(f"⚠️ MongoDB fallback active: {e}", flush=True)
+        print(f"⚠️ MongoDB connection bypassed ({e}). Using in-memory database.", flush=True)
         mongo_available = False
 
 local_users = {}
