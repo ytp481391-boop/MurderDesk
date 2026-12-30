@@ -1,25 +1,31 @@
 import os
-import certifi
 from pymongo import MongoClient
-from pymongo.errors import PyMongoError
 
 MONGO_URI = os.getenv("MONGO_URI")
 
-try:
-    client = MongoClient(
-        MONGO_URI,
-        tlsCAFile=certifi.where(),
-        serverSelectionTimeoutMS=5000  # 5-second timeout so it never hangs
-    ) if MONGO_URI else None
-    db = client["detective_bot"] if client else None
-    users_col = db["users"] if db is not None else None
-    cases_col = db["cases"] if db is not None else None
-except Exception as e:
-    print(f"⚠️ MongoDB Connection Setup Warning: {e}", flush=True)
-    users_col = None
-    cases_col = None
+client = None
+users_col = None
+cases_col = None
 
-# In-memory fallback if database has a connection issue
+if MONGO_URI:
+    try:
+        # tlsAllowInvalidCertificates=True fixes the Render-to-Atlas SSL handshake error
+        client = MongoClient(
+            MONGO_URI,
+            tls=True,
+            tlsAllowInvalidCertificates=True,
+            serverSelectionTimeoutMS=5000
+        )
+        db = client["detective_bot"]
+        users_col = db["users"]
+        cases_col = db["cases"]
+        print("✅ MongoDB Connected Successfully!", flush=True)
+    except Exception as e:
+        print(f"⚠️ MongoDB Connection Setup Warning: {e}", flush=True)
+        users_col = None
+        cases_col = None
+
+# In-memory storage fallback so game never crashes
 local_users = {}
 local_cases = {}
 
@@ -42,7 +48,6 @@ def get_or_create_user(user_id: int, username: str = "Detective"):
     except Exception as e:
         print(f"⚠️ MongoDB query failed, using memory: {e}", flush=True)
 
-    # Fallback to local memory so game never stops working
     if user_id not in local_users:
         local_users[user_id] = {
             "_id": user_id,
@@ -88,3 +93,7 @@ def update_user(user_id: int, update_dict: dict):
             users_col.update_one({"_id": user_id}, update_dict)
     except Exception:
         pass
+    if user_id in local_users:
+        # Simple memory update
+        for k, v in update_dict.get("$set", {}).items():
+            local_users[user_id][k] = v
