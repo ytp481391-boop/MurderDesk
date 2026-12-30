@@ -3,10 +3,13 @@ import re
 import json
 import time
 import random
+import asyncio
 import urllib.parse
 import aiohttp
 
 GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
+GROQ_MODEL = (os.getenv("GROQ_MODEL") or "llama-3.3-70b-versatile").strip()
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 THEME_STYLES = {
     "victorian": "1890s Victorian London noir, dark gaslamp cobblestone street, gritty vintage illustration, dramatic lighting",
@@ -14,13 +17,48 @@ THEME_STYLES = {
     "true_crime": "Cinematic modern crime scene, forensic atmosphere, dramatic shadows, authentic photography",
     "fantasy": "Dark medieval gothic fantasy chamber, ancient grimoire, candlelight, mysterious alchemy",
     "horror": "1920s Lovecraftian cosmic horror, eerie dark mist, ominous architecture, dark watercolor",
-    "scifi": "Abandoned deep space station corridor, flickering red warning lights, realistic sci-fi"
+    "scifi": "Abandoned deep space station corridor, flickering red warning lights, realistic sci-fi",
 }
+
+NO_CLUE_LINES = [
+    "*You look it over carefully, but nothing here connects to the case.*",
+    "*You give it a thorough once-over. Nothing relevant turns up.*",
+    "*You search the area, but find nothing that bears on the investigation.*",
+]
+
+FALLBACK_HINT = "Cross-reference the timestamps on the evidence with each suspect's alibi."
+
+CASE_SCHEMA = """{
+  "title": "The Mystery of the ...",
+  "incident_date": "November 14, 1888 — 11:45 PM",
+  "incident_summary": "Atmospheric summary of the victim, the setting and how the crime was discovered.",
+  "coroner_report": "Cause of death, trauma, toxicology and estimated time of death.",
+  "newspaper_headline": "MURDERER NAME CAGED IN SHADOWS",
+  "locations": [
+    {"id": "loc_1", "name": "...", "description": "...", "image_prompt": "...",
+     "clues": [{"target": "Inspect ...", "finding": "concrete fact"}, {"target": "Examine ...", "finding": "concrete fact"}]},
+    {"id": "loc_2", "name": "...", "description": "...", "image_prompt": "...",
+     "clues": [{"target": "Review ...", "finding": "concrete fact"}]},
+    {"id": "loc_3", "name": "...", "description": "...", "image_prompt": "...",
+     "clues": [{"target": "Search ...", "finding": "concrete fact"}]},
+    {"id": "loc_4", "name": "...", "description": "...", "image_prompt": "...",
+     "clues": [{"target": "Question ...", "finding": "concrete fact"}]}
+  ],
+  "suspects": [
+    {"id": "suspect_1", "name": "...", "gender": "male", "role": "...", "appearance": "...",
+     "personality": "...", "hidden_alibi": "...", "is_guilty": true,
+     "contradiction": "the fact that breaks the alibi", "motive": "..."},
+    {"id": "suspect_2", "name": "...", "gender": "female", "role": "...", "appearance": "...",
+     "personality": "...", "hidden_alibi": "...", "is_guilty": false,
+     "contradiction": "none", "motive": "secret that is not murder"}
+  ],
+  "solution": {"culprit_id": "suspect_1", "summary": "What really happened, step by step."}
+}"""
+
 
 def generate_image_url(prompt: str, theme: str = "victorian", mode: str = "scene") -> str:
     seed = random.randint(1000, 999999)
     if mode == "newspaper":
-        # Exactly matched to 'The Call' (1890s woodcut newspaper broadsheet)
         full_prompt = (
             f"1890s vintage broadsheet front page newspaper clipping 'The Daily Call', "
             f"bold giant headline '{prompt}', detailed woodcut engraving sketch portrait of criminal suspect in square frame, "
@@ -29,221 +67,162 @@ def generate_image_url(prompt: str, theme: str = "victorian", mode: str = "scene
     elif mode == "portrait":
         full_prompt = f"Photorealistic gritty character portrait of a {prompt}, atmospheric dramatic lighting, highly detailed face, authentic period clothing, cinematic composition"
     elif mode == "evidence_board":
-        full_prompt = f"Detective investigation corkboard wall, pinned polaroid photos of suspects, red yarn string connecting evidence notes pushpins, handwritten case index cards, forensic timeline map, dramatic noir detective office shadows, 8k quality masterpiece"
+        full_prompt = "Detective investigation corkboard wall, pinned polaroid photos of suspects, red yarn string connecting evidence notes and pushpins, handwritten case index cards, forensic timeline map, dramatic noir detective office shadows, 8k quality masterpiece"
     else:
         style = THEME_STYLES.get(theme, "cinematic detective scene")
         full_prompt = f"{prompt}, {style}, highly detailed, wide shot, atmospheric environment"
 
     encoded = urllib.parse.quote(full_prompt)
-    return f"https://image.pollinations.ai/prompt/{encoded}?width=900&height=550&model=turbo&nologo=true&enhance=false&seed={seed}"
+    return (
+        f"https://image.pollinations.ai/prompt/{encoded}"
+        f"?width=900&height=550&model=turbo&nologo=true&enhance=false&seed={seed}"
+    )
 
-def extract_json_safely(raw_text: str) -> dict:
+
+def extract_json_safely(raw_text: str):
     if not raw_text:
         return None
-    cleaned = raw_text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-    match = re.search(r'(\{[\s\S]*\})', cleaned)
-    if match:
-        try:
-            return json.loads(match.group(1))
-        except Exception:
-            pass
+    text = re.sub(r"^```(?:json)?|```$", "", raw_text.strip(), flags=re.MULTILINE).strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end <= start:
+        return None
     try:
-        return json.loads(cleaned)
-    except Exception:
+        return json.loads(text[start:end + 1])
+    except json.JSONDecodeError:
         return None
 
-cached_groq_model = None
 
-async def get_active_groq_model() -> str:
-    global cached_groq_model
-    if cached_groq_model:
-        return cached_groq_model
+def clean_reply(text):
+    """Make AI text safe for Telegram Markdown and reject junk such as bare numbers."""
+    if not text:
+        return None
+    text = re.sub(r"[{}\[\]`_#|<>]", "", text).strip()
+    if text.count("*") % 2 == 1:
+        text = text.replace("*", "")
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if len(text) < 12 or re.fullmatch(r"[\d\s.\-eE+]+", text):
+        return None
+    return text
 
+
+def no_clue_reply(action: str) -> str:
+    """Deterministic line for actions that match no real clue, so repeats are consistent."""
+    idx = sum(ord(ch) for ch in action.lower()) % len(NO_CLUE_LINES)
+    return NO_CLUE_LINES[idx]
+
+
+async def call_groq(prompt: str, temperature: float = 0.8, max_tokens: int = None) -> str:
     if not GROQ_API_KEY:
-        return "llama-3.1-8b-instant"
-
-    url = "https://api.groq.com/openai/v1/models"
-    headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
-
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, headers=headers, timeout=10) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    model_ids = [m["id"] for m in data.get("data", [])]
-                    for pref in ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "llama3-70b-8192", "mixtral-8x7b-32768"]:
-                        if pref in model_ids:
-                            cached_groq_model = pref
-                            print(f"✅ Active Groq Model: {cached_groq_model}", flush=True)
-                            return cached_groq_model
-                    if model_ids:
-                        cached_groq_model = model_ids[0]
-                        return cached_groq_model
-    except Exception:
-        pass
-
-    cached_groq_model = "llama-3.1-8b-instant"
-    return cached_groq_model
-
-async def call_groq(prompt: str) -> str:
-    if not GROQ_API_KEY:
+        print("⚠️ GROQ_API_KEY is not set", flush=True)
         return ""
 
-    model = await get_active_groq_model()
-    url = "https://api.groq.com/openai/v1/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json"
-    }
+    headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
     payload = {
-        "model": model,
+        "model": GROQ_MODEL,
         "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.8
+        "temperature": temperature,
     }
+    if max_tokens:
+        payload["max_tokens"] = max_tokens
 
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(url, headers=headers, json=payload, timeout=20) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    return data["choices"][0]["message"]["content"]
-    except Exception as e:
-        print(f"⚠️ Groq request error: {e}", flush=True)
+    timeout = aiohttp.ClientTimeout(total=30)
+    for attempt in (1, 2):
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(GROQ_URL, headers=headers, json=payload) as resp:
+                    body = await resp.text()
+                    if resp.status == 200:
+                        data = json.loads(body)
+                        return (data["choices"][0]["message"]["content"] or "").strip()
+                    print(f"⚠️ Groq HTTP {resp.status} (model={GROQ_MODEL}, attempt {attempt}): {body[:300]}", flush=True)
+                    if resp.status not in (429, 500, 502, 503, 504):
+                        return ""
+        except Exception as e:
+            print(f"⚠️ Groq request error (attempt {attempt}): {e}", flush=True)
+        if attempt == 1:
+            await asyncio.sleep(2)
     return ""
+
 
 async def run_diagnostics(neon_status: bool) -> dict:
     t0 = time.time()
-    res = await call_groq("Reply with 'ONLINE'")
+    res = await call_groq("Reply with exactly one word: ONLINE", temperature=0, max_tokens=5)
     dt = round(time.time() - t0, 2)
-    
+    ok = bool(res) and "ONLINE" in res.upper()
     return {
-        "groq": {"ok": bool(res), "latency": dt, "reply": res.strip() if res else "Check GROQ_API_KEY"},
+        "groq": {
+            "ok": ok,
+            "latency": dt,
+            "reply": res[:60] if res else f"No valid reply from {GROQ_MODEL}. Check Render logs.",
+        },
         "neon": {"ok": neon_status},
-        "images": {"ok": True, "latency": 1.2}
     }
 
-# --- PROCEDURAL FICTIONAL CASE ENGINE ---
 
-async def generate_fictional_case(theme: str, language: str = "en") -> dict:
-    sys_prompt = f"""You are a master mystery novelist (like Agatha Christie & Arthur Conan Doyle).
-Design a complex, brilliant original 30-minute murder mystery investigation.
-Theme: {theme}
-Language: {language}
+def validate_case(data: dict) -> bool:
+    """Check the AI case is playable and normalise it. Returns False if it is not usable."""
+    try:
+        locations = data.get("locations")
+        suspects = data.get("suspects")
+        if not isinstance(locations, list) or len(locations) < 2:
+            return False
+        if not isinstance(suspects, list) or len(suspects) < 2:
+            return False
 
-RULES FOR 30-MINUTE DEPTH:
-1. An intricate plot with a precise TIMELINE (Time of death, when suspects were seen).
-2. Official CORONER / AUTOPSY findings (cause of death, physical trauma, toxicology).
-3. 4 distinct interconnected locations:
-   - Location 1: The Crime Scene (Forensics, locked room clues, physical traces).
-   - Location 2: The Coroner's Forensic Lab (Autopsy details & chemical analysis).
-   - Location 3: The Primary Suspect's Quarters (Locked desk, forged documents, luggage).
-   - Location 4: The Alibi Establishment (Tavern / Train Depot / Lounge where witnesses saw the suspect).
-4. Exactly 2 detailed suspects:
-   - Suspect 1 (Guilty): Has a specific alibi that is CONTRADICTED by physical evidence or witness timestamps.
-   - Suspect 2 (Innocent): Has secrets/motives but a genuine alibi.
-5. Newspaper headline for the final broadsheet.
+        for loc in locations:
+            if not loc.get("id") or not loc.get("name"):
+                return False
+            loc["clues"] = [
+                c for c in loc.get("clues", [])
+                if isinstance(c, dict) and c.get("target") and c.get("finding")
+            ]
+            loc.setdefault("description", "")
+            loc.setdefault("image_prompt", loc["name"])
 
-Output ONLY pure raw JSON (no markdown backticks):
-{{
-  "title": "The Mystery of the [Object / Victim Name]",
-  "incident_date": "November 14, 1888 — 11:45 PM",
-  "incident_summary": "Rich atmospheric summary introducing the victim, setting, and discovering the crime.",
-  "newspaper_headline": "MURDERER [NAME] CAGED IN SHADOWS",
-  "coroner_report": "Coroner's official findings: Estimated time of death between 10:45 PM and 11:15 PM.",
-  "locations": [
-    {{
-      "id": "loc_1",
-      "name": "The Crime Scene",
-      "description": "Disturbed furniture, blood marks, and evidence tags on the floor.",
-      "image_prompt": "Victorian dark study room with open safe, overturned chair, and rainy window",
-      "clues": [
-        {{"target": "Inspect Open Safe", "finding": "The safe door mechanism was bypassed with a custom duplicate key at 10:50 PM."}},
-        {{"target": "Examine Desk Clock", "finding": "The glass is shattered and hands are frozen at 11:02 PM."}}
-      ]
-    }},
-    {{
-      "id": "loc_2",
-      "name": "The Forensic Medical Lab",
-      "description": "Cold marble dissection tables under flickering gas lamps.",
-      "image_prompt": "Victorian morgue examination room with jars, medical tools, and dark shadows",
-      "clues": [
-        {{"target": "Review Toxicology Report", "finding": "Traces of rare bitter almond residue detected along the victim's lip."}}
-      ]
-    }},
-    {{
-      "id": "loc_3",
-      "name": "The Suspect's Quarters",
-      "description": "A cluttered apartment with travel trunks packed near the door.",
-      "image_prompt": "Victorian gentleman's study with scattered papers and luggage",
-      "clues": [
-        {{"target": "Search Desk Drawer", "finding": "A forged will and a train ticket booked for midnight."}}
-      ]
-    }},
-    {{
-      "id": "loc_4",
-      "name": "The Wharfside Tavern",
-      "description": "A smoky evening lounge frequented by night workers.",
-      "image_prompt": "Atmospheric vintage tavern with patrons and candlelight",
-      "clues": [
-        {{"target": "Question Bartender", "finding": "The bartender swears the suspect slipped out the side door at 10:40 PM, contradicting their alibi."}}
-      ]
-    }}
-  ],
-  "suspects": [
-    {{
-      "id": "suspect_1",
-      "name": "Lord Julian Vance",
-      "gender": "male",
-      "role": "Chief Beneficiary",
-      "appearance": "45-year old nobleman, sharp calculating eyes, dark tailored overcoat",
-      "personality": "Arrogant, defensive, avoids direct eye contact",
-      "hidden_alibi": "Claims he was drinking at the tavern until midnight.",
-      "is_guilty": true,
-      "contradiction": "The bartender confirms he slipped out at 10:40 PM, giving him time to reach the crime scene at 10:50 PM.",
-      "motive": "Facing bankruptcy due to debts found in his private ledger."
-    }},
-    {{
-      "id": "suspect_2",
-      "name": "Lady Clara Sterling",
-      "gender": "female",
-      "role": "The Niece & Heiress",
-      "appearance": "30-year old gentlewoman in mourning dress, pale and anxious",
-      "personality": "Cooperative, speaking in quiet measured tones",
-      "hidden_alibi": "Was taking tea with family at home.",
-      "is_guilty": false,
-      "contradiction": "None",
-      "motive": "None"
-    }}
-  ],
-  "solution": {{
-    "culprit_id": "suspect_1",
-    "summary": "Lord Julian Vance slipped away from the tavern at 10:40 PM, bypassed the safe at 10:50 PM, administered the poison, and returned before anyone noticed his absence."
-  }}
-}}"""
+        for s in suspects:
+            if not s.get("id") or not s.get("name"):
+                return False
+            s["is_guilty"] = str(s.get("is_guilty", False)).lower() == "true"
+            for field, default in (
+                ("gender", "male"), ("role", "Suspect"), ("appearance", ""),
+                ("personality", ""), ("hidden_alibi", ""), ("contradiction", "None"),
+                ("motive", "None"),
+            ):
+                s.setdefault(field, default)
 
-    raw = await call_groq(sys_prompt)
-    if raw:
-        data = extract_json_safely(raw)
-        if data and "locations" in data and len(data["locations"]) >= 3 and "suspects" in data:
-            return data
+        guilty = [s for s in suspects if s["is_guilty"]]
+        if len(guilty) != 1:
+            return False
 
-    # Reliable procedural fallback
+        data.setdefault("solution", {})
+        data["solution"]["culprit_id"] = guilty[0]["id"]
+        data["solution"].setdefault("summary", "The investigation concluded.")
+        for field in ("title", "incident_date", "incident_summary", "coroner_report", "newspaper_headline"):
+            data.setdefault(field, "")
+        if not data["title"]:
+            data["title"] = "The Unsolved Case"
+        return True
+    except Exception:
+        return False
+
+
+def fallback_case() -> dict:
     return {
         "title": "The Mystery of the Blackwood Vault",
         "incident_date": "November 14, 1888 — 11:45 PM",
         "incident_summary": "Rain lashes against the manor windows. Lord Blackwood was found slumped in his private study with the vault door standing open.",
         "newspaper_headline": "MURDERER VANCE CAGED BEHIND BARS",
-        "coroner_report": "Coroner's autopsy findings: Estimated time of death between 10:45 PM and 11:15 PM.",
+        "coroner_report": "Coroner's findings: estimated time of death between 10:45 PM and 11:15 PM. Traces of white arsenic on the goblet rim.",
         "locations": [
             {
                 "id": "loc_1",
                 "name": "The Private Study (Crime Scene)",
-                "description": "Disturbed furniture, an overturned goblet, and a forced vault door.",
+                "description": "Disturbed furniture, an overturned goblet, and an open vault door.",
                 "image_prompt": "Victorian study room with open safe, overturned goblet, rainy window",
                 "clues": [
                     {"target": "Inspect Open Vault", "finding": "The lock mechanism was bypassed using a custom key at 10:50 PM."},
-                    {"target": "Examine Desk Clock", "finding": "Hands are shattered and stopped at 11:02 PM."}
-                ]
+                    {"target": "Examine Desk Clock", "finding": "The clock hands are stopped at 11:02 PM."},
+                ],
             },
             {
                 "id": "loc_2",
@@ -251,8 +230,8 @@ Output ONLY pure raw JSON (no markdown backticks):
                 "description": "Cold marble tables under flickering gas lamps.",
                 "image_prompt": "Victorian morgue dissection table with instruments",
                 "clues": [
-                    {"target": "Review Toxicology Report", "finding": "Traces of rare white arsenic detected along the goblet rim."}
-                ]
+                    {"target": "Review Toxicology Report", "finding": "Traces of white arsenic were found along the goblet rim."},
+                ],
             },
             {
                 "id": "loc_3",
@@ -260,18 +239,18 @@ Output ONLY pure raw JSON (no markdown backticks):
                 "description": "Scattered papers and packed luggage.",
                 "image_prompt": "Victorian gentleman's quarters with packed luggage",
                 "clues": [
-                    {"target": "Search Metal Box", "finding": "A forged will naming Julian Vance as sole heir."}
-                ]
+                    {"target": "Search Metal Box", "finding": "A forged will names Julian Vance as sole heir."},
+                ],
             },
             {
                 "id": "loc_4",
                 "name": "The Wharfside Tavern",
-                "description": "Dimly lit tavern near the river.",
+                "description": "A dim tavern near the river.",
                 "image_prompt": "Moody vintage tavern interior",
                 "clues": [
-                    {"target": "Question Bartender", "finding": "The bartender confirms Vance slipped out the side door at 10:40 PM."}
-                ]
-            }
+                    {"target": "Question Bartender", "finding": "The bartender saw Vance slip out the side door at 10:40 PM."},
+                ],
+            },
         ],
         "suspects": [
             {
@@ -283,8 +262,8 @@ Output ONLY pure raw JSON (no markdown backticks):
                 "personality": "Arrogant, defensive, avoids eye contact",
                 "hidden_alibi": "Claims he was drinking at the tavern until midnight.",
                 "is_guilty": True,
-                "contradiction": "The bartender confirms he slipped out at 10:40 PM, placing him at the scene during the time of death.",
-                "motive": "Facing bankruptcy due to massive forged audit ledgers."
+                "contradiction": "The bartender saw him leave at 10:40 PM, placing him near the study at the time of death.",
+                "motive": "Facing bankruptcy due to forged audit ledgers.",
             },
             {
                 "id": "suspect_2",
@@ -292,63 +271,121 @@ Output ONLY pure raw JSON (no markdown backticks):
                 "gender": "female",
                 "role": "The Niece",
                 "appearance": "30-year old woman in mourning attire",
-                "personality": "Cooperative",
-                "hidden_alibi": "Was verified at home.",
+                "personality": "Cooperative, measured tones",
+                "hidden_alibi": "Was at home taking tea with the household staff.",
                 "is_guilty": False,
                 "contradiction": "None",
-                "motive": "None"
-            }
+                "motive": "Secretly borrowed money from the family accounts.",
+            },
         ],
         "solution": {
             "culprit_id": "suspect_1",
-            "summary": "Julian Vance slipped away from the tavern at 10:40 PM, poisoned the goblet, unlocked the vault, and fled back to create a false alibi."
-        }
+            "summary": "Julian Vance slipped away from the tavern at 10:40 PM, poisoned the goblet, opened the vault, and returned to fabricate an alibi.",
+        },
     }
 
-async def judge_custom_action(case_data: dict, loc_name: str, action: str, language: str) -> str:
-    prompt = f"""You are the Game Master in a serious detective RPG.
-Location: {loc_name}
-Case: {case_data.get('title')}
-Detective's Custom Action: "{action}"
-Language: {language}
 
-Evaluate what the detective discovers realistically in 2 sentences. Include physical actions in *asterisks*."""
-    resp = await call_groq(prompt)
-    if resp:
-        return re.sub(r'[{}\[\]"]', '', resp).strip()
-    return "*You search meticulously, but find no additional clues here.*"
+async def generate_fictional_case(theme: str, language: str = "en") -> dict:
+    prompt = (
+        "You are a master mystery novelist (in the style of Agatha Christie and Arthur Conan Doyle).\n"
+        "Design an original, fair-play murder mystery solvable in about 30 minutes.\n"
+        f"Theme: {theme}\n"
+        f"Language for all player-facing text: {language}\n\n"
+        "RULES:\n"
+        "1. Establish a precise timeline: time of death, and when each suspect was seen and where.\n"
+        "2. The coroner report gives cause of death, physical trauma and toxicology.\n"
+        "3. Exactly 4 locations, in this order: the crime scene, the forensic lab, the primary suspect's quarters, and an alibi location.\n"
+        "4. Each location has 1 or 2 clues. A clue 'target' is a short action the player types (e.g. 'Inspect open safe'). A clue 'finding' is one concrete fact.\n"
+        "5. Exactly 2 suspects. The guilty suspect (is_guilty true) has a public alibi that the clues contradict. The innocent suspect has a secret but a genuine alibi.\n"
+        "6. The guilty suspect's contradiction must be backed by a clue finding that states the same facts. Clues must never contradict each other.\n"
+        "7. The solution summary must follow from the clues.\n"
+        "8. newspaper_headline is a short all-caps headline naming the guilty suspect.\n\n"
+        "Output ONLY raw JSON matching this schema. No markdown, no comments:\n"
+        + CASE_SCHEMA
+    )
 
-async def interrogate_suspect_ai(case_data: dict, suspect: dict, question: str, language: str) -> str:
-    prompt = f"""You are roleplaying as {suspect['name']} ({suspect.get('gender', 'unknown')}, {suspect.get('role')}) in a serious murder mystery.
-Personality: {suspect.get('personality')}
-Guilty: {suspect.get('is_guilty')}
-Your Secret Alibi: {suspect.get('hidden_alibi')}
-Contradiction you hide: {suspect.get('contradiction')}
+    raw = await call_groq(prompt, temperature=0.9, max_tokens=3000)
+    data = extract_json_safely(raw)
+    if data and validate_case(data):
+        return data
+
+    print("⚠️ AI case generation failed or was invalid. Using fallback case.", flush=True)
+    fallback = fallback_case()
+    validate_case(fallback)
+    return fallback
+
+
+async def judge_unused_placeholder():
+    return None
+
+
+async def interrogate_suspect_ai(case_data: dict, suspect: dict, question: str,
+                                 language: str, history: list, known_evidence: list) -> str:
+    history_text = "\n".join(
+        f"Detective: {h['q']}\n{suspect['name']}: {h['a']}" for h in history[-6:]
+    ) or "(This is the first question.)"
+    evidence_text = "\n".join(f"- {e}" for e in known_evidence) or "- (none yet)"
+    guilty_text = "yes" if suspect.get("is_guilty") else "no"
+
+    prompt = f"""You are roleplaying as {suspect['name']} ({suspect.get('gender')}, {suspect.get('role')}) in a murder mystery.
+Scene: {case_data.get('incident_summary')}
+Your personality: {suspect.get('personality')}
+Your public alibi: {suspect.get('hidden_alibi')}
+Your secret weak point: {suspect.get('contradiction')}
+Your secret motive: {suspect.get('motive')}
+Actually guilty: {guilty_text}
+
+Evidence the detective has found so far:
+{evidence_text}
+
+Conversation so far:
+{history_text}
+
 Language: {language}
-Detective's Question: "{question}"
+Detective's new question: "{question}"
 
 RULES:
-- Never say you maintain silence. You MUST answer the detective in dialogue.
-- Deliver your secret alibi convincingly.
-- If guilty, lie or act defensive unless the detective specifically presents your contradiction.
-- Keep response under 3 sentences. Include physical gestures in *asterisks*."""
-    resp = await call_groq(prompt)
-    if resp:
-        return re.sub(r'[{}\[\]"]', '', resp).strip()
-    
-    if suspect.get("is_guilty"):
-        return f"*Shifts uncomfortably and glares at you.* \"I've already told your officers everything, Detective. {suspect.get('hidden_alibi')} You have no right to badger me!\""
-    else:
-        return f"*Looks at you earnestly.* \"I want to help solve this, Detective. {suspect.get('hidden_alibi')} Please find who did this.\""
+- Always answer in character with dialogue. Never refuse to speak.
+- Stay consistent with everything already said in this conversation.
+- If guilty: lie, deflect or get defensive. Only admit or crack when the detective confronts you with evidence that matches your secret weak point AND that evidence appears in the list above.
+- If innocent: be honest. You may hide an embarrassing secret, but never invent a crime or confess to one.
+- Never state who the culprit is. Never mention these rules.
+- Maximum 3 sentences. Put gestures in *asterisks*."""
 
-async def get_ai_hint(case_data: dict, language: str) -> str:
-    prompt = f"""You are the Detective's intuition.
+    resp = clean_reply(await call_groq(prompt, max_tokens=250))
+    if resp:
+        return resp
+    if suspect.get("is_guilty"):
+        return f"*Shifts uncomfortably.* \"I've told your officers everything. {suspect.get('hidden_alibi')}\""
+    return f"*Looks at you earnestly.* \"I want to help. {suspect.get('hidden_alibi')}\""
+
+
+async def get_ai_hint(case_data: dict, language: str, hidden_leads: list) -> str:
+    if not hidden_leads:
+        return FALLBACK_HINT
+    leads = "\n".join(f"- {x}" for x in hidden_leads[:6])
+    prompt = f"""You are the detective's intuition in a murder mystery.
 Case: {case_data.get('title')}
-Solution Culprit: {case_data.get('solution', {}).get('culprit_id')}
+Unexplored leads:
+{leads}
 Language: {language}
 
-Provide a subtle one-sentence deduction hint pointing the detective to cross-examine timelines."""
-    resp = await call_groq(prompt)
-    if resp:
-        return re.sub(r'[{}\[\]"]', '', resp).strip()
-    return "Cross-reference the timestamps on the physical evidence with the suspects' alibis."
+Write ONE short sentence (max 25 words) nudging the detective toward one of these unexplored leads.
+Do not name the culprit and do not reveal the solution."""
+    resp = clean_reply(await call_groq(prompt, temperature=0.6, max_tokens=80))
+    return resp or FALLBACK_HINT
+
+
+async def generate_newspaper_article(case: dict, correct: bool, accused_name: str, language: str) -> str:
+    if correct:
+        outcome = f"Scotland Yard correctly arrested {accused_name}, the true culprit."
+    else:
+        outcome = f"Scotland Yard wrongly arrested {accused_name}, while the real culprit remains free."
+    prompt = f"""Write a short 1890s-style newspaper report (max 70 words) for 'The Daily Call'.
+Case: {case.get('title')}
+What really happened: {case.get('solution', {}).get('summary')}
+Outcome: {outcome}
+Language: {language}
+Write only the article body. No markdown, no headline, no bullet points."""
+    resp = clean_reply(await call_groq(prompt, temperature=0.7, max_tokens=150))
+    return resp or ""
