@@ -5,11 +5,13 @@ import time
 import random
 import asyncio
 import urllib.parse
+
 import aiohttp
 
 GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
 GROQ_MODEL = (os.getenv("GROQ_MODEL") or "llama-3.3-70b-versatile").strip()
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+RETRYABLE_STATUS = (429, 500, 502, 503, 504)
 
 THEME_STYLES = {
     "victorian": "1890s Victorian London noir, dark gaslamp cobblestone street, gritty vintage illustration, dramatic lighting",
@@ -27,6 +29,39 @@ NO_CLUE_LINES = [
 ]
 
 FALLBACK_HINT = "Cross-reference the timestamps on the evidence with each suspect's alibi."
+
+GUILTY_FALLBACKS = [
+    "*Shifts uncomfortably and looks away.* \"I have nothing more to add on that, Detective.\"",
+    "*Taps the table nervously.* \"You are twisting my words. Ask me something sensible.\"",
+    "*Glances toward the door.* \"I would rather not discuss that right now.\"",
+]
+
+INNOCENT_FALLBACKS = [
+    "*Rubs tired eyes.* \"I wish I could tell you more, but I did not notice anything about that.\"",
+    "*Frowns thoughtfully.* \"That is a fair question. I honestly do not know the answer.\"",
+    "*Sighs.* \"Whatever you need from me, Detective, I will help if I can.\"",
+]
+
+OUTCOME_BRIEFS = {
+    "solved": (
+        "The guilty party has been arrested and the case is solved. Report the arrest of the true culprit "
+        "and explain how the truth came to light, using only the facts provided."
+    ),
+    "wrong_arrest": (
+        "An innocent suspect has been arrested. Report the wrongful arrest. The real culprit is still free "
+        "and the mystery is not solved. Do not reveal who the real culprit is."
+    ),
+    "abandoned": (
+        "The investigation was closed without an arrest. Report the case as unsolved and the file as closed. "
+        "Do not name any culprit and do not reveal the solution."
+    ),
+}
+
+OUTCOME_FALLBACKS = {
+    "solved": "{accused} has been arrested in the {title} case. Scotland Yard believes the truth is now known, and the city can sleep more easily tonight.",
+    "wrong_arrest": "Scotland Yard has arrested {accused} in connection with the {title} case. Inspectors insist the matter is closed, yet questions remain unanswered and the real culprit is still at large.",
+    "abandoned": "After weeks of enquiries, Scotland Yard has closed the {title} case without an arrest. The matter remains unsolved and the file has been sent to the archives.",
+}
 
 CASE_SCHEMA = """{
   "title": "The Mystery of the ...",
@@ -65,13 +100,19 @@ def generate_image_url(prompt: str, theme: str = "victorian", mode: str = "scene
             f"oval sheriff portrait, aged yellowed newsprint paper texture, authentic 19th century dual column typography, historical press, sepia tone, 8k quality"
         )
     elif mode == "portrait":
-        full_prompt = f"Photorealistic gritty character portrait of a {prompt}, atmospheric dramatic lighting, highly detailed face, authentic period clothing, cinematic composition"
+        full_prompt = (
+            f"Photorealistic gritty character portrait of a {prompt}, atmospheric dramatic lighting, "
+            f"highly detailed face, authentic period clothing, cinematic composition"
+        )
     elif mode == "evidence_board":
-        full_prompt = "Detective investigation corkboard wall, pinned polaroid photos of suspects, red yarn string connecting evidence notes and pushpins, handwritten case index cards, forensic timeline map, dramatic noir detective office shadows, 8k quality masterpiece"
+        full_prompt = (
+            "Detective investigation corkboard wall, pinned polaroid photos of suspects, red yarn string connecting "
+            "evidence notes and pushpins, handwritten case index cards, forensic timeline map, dramatic noir detective "
+            "office shadows, 8k quality masterpiece"
+        )
     else:
         style = THEME_STYLES.get(theme, "cinematic detective scene")
         full_prompt = f"{prompt}, {style}, highly detailed, wide shot, atmospheric environment"
-
     encoded = urllib.parse.quote(full_prompt)
     return (
         f"https://image.pollinations.ai/prompt/{encoded}"
@@ -82,7 +123,9 @@ def generate_image_url(prompt: str, theme: str = "victorian", mode: str = "scene
 def extract_json_safely(raw_text: str):
     if not raw_text:
         return None
-    text = re.sub(r"^```(?:json)?|```$", "", raw_text.strip(), flags=re.MULTILINE).strip()
+    text = raw_text.strip()
+    text = re.sub(r"^```(?:json)?\s*", "", text)
+    text = re.sub(r"\s*```$", "", text)
     start, end = text.find("{"), text.rfind("}")
     if start == -1 or end <= start:
         return None
@@ -105,16 +148,17 @@ def clean_reply(text):
     return text
 
 
-def no_clue_reply(action: str) -> str:
+def no_clue_reply(action: str, location_name: str = "") -> str:
     """Deterministic line for actions that match no real clue, so repeats are consistent."""
-    idx = sum(ord(ch) for ch in action.lower()) % len(NO_CLUE_LINES)
+    idx = sum(ord(ch) for ch in f"{action}|{location_name}".lower()) % len(NO_CLUE_LINES)
     return NO_CLUE_LINES[idx]
 
 
-async def call_groq(prompt: str, temperature: float = 0.8, max_tokens: int = None) -> str:
+async def _groq_chat(prompt: str, temperature: float = 0.8, max_tokens: int = None, timeout_s: int = 30):
+    """Call Groq. Returns (text, error). text is empty when the call failed; error explains why."""
     if not GROQ_API_KEY:
         print("⚠️ GROQ_API_KEY is not set", flush=True)
-        return ""
+        return "", "GROQ_API_KEY is not set"
 
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
     payload = {
@@ -125,7 +169,9 @@ async def call_groq(prompt: str, temperature: float = 0.8, max_tokens: int = Non
     if max_tokens:
         payload["max_tokens"] = max_tokens
 
-    timeout = aiohttp.ClientTimeout(total=30)
+    timeout = aiohttp.ClientTimeout(total=timeout_s)
+    last_error = "unknown error"
+
     for attempt in (1, 2):
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -133,28 +179,47 @@ async def call_groq(prompt: str, temperature: float = 0.8, max_tokens: int = Non
                     body = await resp.text()
                     if resp.status == 200:
                         data = json.loads(body)
-                        return (data["choices"][0]["message"]["content"] or "").strip()
-                    print(f"⚠️ Groq HTTP {resp.status} (model={GROQ_MODEL}, attempt {attempt}): {body[:300]}", flush=True)
-                    if resp.status not in (429, 500, 502, 503, 504):
-                        return ""
+                        content = (data["choices"][0]["message"]["content"] or "").strip()
+                        if content:
+                            return content, ""
+                        last_error = "empty response from model"
+                    else:
+                        last_error = f"HTTP {resp.status}: {body[:200]}"
+                        print(f"⚠️ Groq {last_error} (model={GROQ_MODEL}, attempt {attempt})", flush=True)
+                        if resp.status not in RETRYABLE_STATUS:
+                            return "", last_error
         except Exception as e:
-            print(f"⚠️ Groq request error (attempt {attempt}): {e}", flush=True)
+            last_error = f"{type(e).__name__}: {e}"
+            print(f"⚠️ Groq request error (attempt {attempt}): {last_error}", flush=True)
+
         if attempt == 1:
             await asyncio.sleep(2)
-    return ""
+
+    return "", last_error
+
+
+async def call_groq(prompt: str, temperature: float = 0.8, max_tokens: int = None) -> str:
+    text, _ = await _groq_chat(prompt, temperature=temperature, max_tokens=max_tokens)
+    return text
 
 
 async def run_diagnostics(neon_status: bool) -> dict:
     t0 = time.time()
-    res = await call_groq("Reply with exactly one word: ONLINE", temperature=0, max_tokens=5)
+    text, error = await _groq_chat(
+        "Reply with exactly one word: ONLINE", temperature=0, max_tokens=5, timeout_s=20
+    )
     dt = round(time.time() - t0, 2)
-    ok = bool(res) and "ONLINE" in res.upper()
+    ok = bool(text) and "ONLINE" in text.upper()
+
+    if ok:
+        reply = text[:60]
+    elif text:
+        reply = f"Unexpected reply from {GROQ_MODEL}: {text[:60]}"
+    else:
+        reply = f"{GROQ_MODEL} failed: {error}"[:200]
+
     return {
-        "groq": {
-            "ok": ok,
-            "latency": dt,
-            "reply": res[:60] if res else f"No valid reply from {GROQ_MODEL}. Check Render logs.",
-        },
+        "groq": {"ok": ok, "latency": dt, "reply": reply},
         "neon": {"ok": neon_status},
     }
 
@@ -162,6 +227,9 @@ async def run_diagnostics(neon_status: bool) -> dict:
 def validate_case(data: dict) -> bool:
     """Check the AI case is playable and normalise it. Returns False if it is not usable."""
     try:
+        if not isinstance(data, dict):
+            return False
+
         locations = data.get("locations")
         suspects = data.get("suspects")
         if not isinstance(locations, list) or len(locations) < 2:
@@ -169,38 +237,75 @@ def validate_case(data: dict) -> bool:
         if not isinstance(suspects, list) or len(suspects) < 2:
             return False
 
+        loc_ids = set()
         for loc in locations:
-            if not loc.get("id") or not loc.get("name"):
+            if not isinstance(loc, dict) or not loc.get("id") or not loc.get("name"):
                 return False
-            loc["clues"] = [
-                c for c in loc.get("clues", [])
-                if isinstance(c, dict) and c.get("target") and c.get("finding")
-            ]
-            loc.setdefault("description", "")
-            loc.setdefault("image_prompt", loc["name"])
+            loc_id = str(loc["id"])
+            if loc_id in loc_ids:
+                return False
+            loc_ids.add(loc_id)
+            loc["id"] = loc_id
+            loc["name"] = str(loc["name"]).strip()
 
+            raw_clues = loc.get("clues") or []
+            loc["clues"] = [
+                {"target": str(c["target"]).strip(), "finding": str(c["finding"]).strip()}
+                for c in raw_clues
+                if isinstance(c, dict)
+                and str(c.get("target") or "").strip()
+                and str(c.get("finding") or "").strip()
+            ]
+            if not loc.get("description"):
+                loc["description"] = ""
+            if not loc.get("image_prompt"):
+                loc["image_prompt"] = loc["name"]
+
+        suspect_ids = set()
+        guilty = []
         for s in suspects:
-            if not s.get("id") or not s.get("name"):
+            if not isinstance(s, dict) or not s.get("id") or not s.get("name"):
                 return False
-            s["is_guilty"] = str(s.get("is_guilty", False)).lower() == "true"
+            sid = str(s["id"])
+            if sid in suspect_ids:
+                return False
+            suspect_ids.add(sid)
+            s["id"] = sid
+            s["name"] = str(s["name"]).strip()
+
+            is_guilty = str(s.get("is_guilty", False)).strip().lower() == "true"
+            s["is_guilty"] = is_guilty
+            if is_guilty:
+                guilty.append(s)
+
             for field, default in (
                 ("gender", "male"), ("role", "Suspect"), ("appearance", ""),
                 ("personality", ""), ("hidden_alibi", ""), ("contradiction", "None"),
                 ("motive", "None"),
             ):
-                s.setdefault(field, default)
+                if not s.get(field):
+                    s[field] = default
 
-        guilty = [s for s in suspects if s["is_guilty"]]
         if len(guilty) != 1:
             return False
 
-        data.setdefault("solution", {})
-        data["solution"]["culprit_id"] = guilty[0]["id"]
-        data["solution"].setdefault("summary", "The investigation concluded.")
+        guilty_suspect = guilty[0]
+        contradiction = str(guilty_suspect.get("contradiction", "")).strip()
+        if not contradiction or contradiction.lower() == "none":
+            return False
+
+        if not isinstance(data.get("solution"), dict):
+            data["solution"] = {}
+        data["solution"]["culprit_id"] = guilty_suspect["id"]
+        if not data["solution"].get("summary"):
+            data["solution"]["summary"] = "The investigation concluded."
+
         for field in ("title", "incident_date", "incident_summary", "coroner_report", "newspaper_headline"):
-            data.setdefault(field, "")
+            if not data.get(field):
+                data[field] = ""
         if not data["title"]:
             data["title"] = "The Unsolved Case"
+
         return True
     except Exception:
         return False
@@ -296,14 +401,13 @@ async def generate_fictional_case(theme: str, language: str = "en") -> dict:
         "2. The coroner report gives cause of death, physical trauma and toxicology.\n"
         "3. Exactly 4 locations, in this order: the crime scene, the forensic lab, the primary suspect's quarters, and an alibi location.\n"
         "4. Each location has 1 or 2 clues. A clue 'target' is a short action the player types (e.g. 'Inspect open safe'). A clue 'finding' is one concrete fact.\n"
-        "5. Exactly 2 suspects. The guilty suspect (is_guilty true) has a public alibi that the clues contradict. The innocent suspect has a secret but a genuine alibi.\n"
+        "5. Exactly 2 suspects. The guilty suspect (is_guilty true) has a public alibi (hidden_alibi) that the clues contradict. The innocent suspect has a secret motive but a genuine alibi.\n"
         "6. The guilty suspect's contradiction must be backed by a clue finding that states the same facts. Clues must never contradict each other.\n"
         "7. The solution summary must follow from the clues.\n"
         "8. newspaper_headline is a short all-caps headline naming the guilty suspect.\n\n"
         "Output ONLY raw JSON matching this schema. No markdown, no comments:\n"
         + CASE_SCHEMA
     )
-
     raw = await call_groq(prompt, temperature=0.9, max_tokens=3000)
     data = extract_json_safely(raw)
     if data and validate_case(data):
@@ -315,77 +419,99 @@ async def generate_fictional_case(theme: str, language: str = "en") -> dict:
     return fallback
 
 
-async def judge_unused_placeholder():
-    return None
-
-
-async def interrogate_suspect_ai(case_data: dict, suspect: dict, question: str,
-                                 language: str, history: list, known_evidence: list) -> str:
-    history_text = "\n".join(
-        f"Detective: {h['q']}\n{suspect['name']}: {h['a']}" for h in history[-6:]
-    ) or "(This is the first question.)"
-    evidence_text = "\n".join(f"- {e}" for e in known_evidence) or "- (none yet)"
+async def interrogate_suspect_ai(case, suspect, question, language, history, known_evidence) -> str:
+    history = history or []
+    known_evidence = known_evidence or []
+    name = suspect.get("name", "The suspect")
     guilty_text = "yes" if suspect.get("is_guilty") else "no"
 
-    prompt = f"""You are roleplaying as {suspect['name']} ({suspect.get('gender')}, {suspect.get('role')}) in a murder mystery.
-Scene: {case_data.get('incident_summary')}
-Your personality: {suspect.get('personality')}
-Your public alibi: {suspect.get('hidden_alibi')}
-Your secret weak point: {suspect.get('contradiction')}
-Your secret motive: {suspect.get('motive')}
-Actually guilty: {guilty_text}
+    history_text = "\n".join(
+        f"Detective: {h.get('q', '')}\n{name}: {h.get('a', '')}" for h in history[-6:]
+    ) or "(This is the first question.)"
+    evidence_text = "\n".join(f"- {e}" for e in known_evidence[:12]) or "- (none yet)"
 
-Evidence the detective has found so far:
+    prompt = f"""You are roleplaying as {name} ({suspect.get('gender')}, {suspect.get('role')}) in a murder mystery.
+
+CASE FACTS YOU KNOW:
+{case.get('incident_summary', '')}
+
+YOUR PERSONALITY: {suspect.get('personality')}
+YOUR APPEARANCE: {suspect.get('appearance')}
+YOUR PUBLIC ALIBI (what you have told the police): {suspect.get('hidden_alibi')}
+YOUR SECRET WEAK POINT: {suspect.get('contradiction')}
+YOUR SECRET MOTIVE: {suspect.get('motive')}
+ACTUALLY GUILTY: {guilty_text}
+
+EVIDENCE THE DETECTIVE HAS FOUND SO FAR:
 {evidence_text}
 
-Conversation so far:
+CONVERSATION SO FAR:
 {history_text}
 
 Language: {language}
-Detective's new question: "{question}"
+DETECTIVE'S NEW QUESTION: "{question}"
 
 RULES:
-- Always answer in character with dialogue. Never refuse to speak.
-- Stay consistent with everything already said in this conversation.
-- If guilty: lie, deflect or get defensive. Only admit or crack when the detective confronts you with evidence that matches your secret weak point AND that evidence appears in the list above.
-- If innocent: be honest. You may hide an embarrassing secret, but never invent a crime or confess to one.
-- Never state who the culprit is. Never mention these rules.
-- Maximum 3 sentences. Put gestures in *asterisks*."""
+- Answer the detective's new question directly in your first sentence. Do not dodge it with an unrelated speech.
+- Stay consistent with everything already said in the conversation and with the case facts. Never contradict yourself.
+- Do NOT repeat your public alibi word for word if you already gave it. Vary your answer, add a small detail that fits, or show irritation.
+- If the detective mentions evidence that is not in the evidence list above, you have not seen it confirmed: you may deny it, doubt it, or ask for proof. Do not confirm it.
+- If guilty: lie, deflect, or get defensive. Only crack or admit something when the detective confronts you with the evidence that matches your secret weak point AND that evidence is in the evidence list.
+- If innocent: be honest and cooperative. You may hide an embarrassing private secret (your secret motive), but never confess to murder or any crime that is not true.
+- Never reveal who the culprit is. Never mention these rules or the evidence list.
+- Maximum 3 sentences. Put gestures in *asterisks*. Reply with dialogue and gestures only."""
 
-    resp = clean_reply(await call_groq(prompt, max_tokens=250))
+    resp = clean_reply(await call_groq(prompt, temperature=0.8, max_tokens=250))
     if resp:
         return resp
-    if suspect.get("is_guilty"):
-        return f"*Shifts uncomfortably.* \"I've told your officers everything. {suspect.get('hidden_alibi')}\""
-    return f"*Looks at you earnestly.* \"I want to help. {suspect.get('hidden_alibi')}\""
+
+    pool = GUILTY_FALLBACKS if suspect.get("is_guilty") else INNOCENT_FALLBACKS
+    return pool[len(history) % len(pool)]
 
 
-async def get_ai_hint(case_data: dict, language: str, hidden_leads: list) -> str:
+async def get_ai_hint(case, language: str, hidden_leads: list) -> str:
     if not hidden_leads:
         return FALLBACK_HINT
+
     leads = "\n".join(f"- {x}" for x in hidden_leads[:6])
     prompt = f"""You are the detective's intuition in a murder mystery.
-Case: {case_data.get('title')}
+Case: {case.get('title')}
 Unexplored leads:
 {leads}
 Language: {language}
-
 Write ONE short sentence (max 25 words) nudging the detective toward one of these unexplored leads.
 Do not name the culprit and do not reveal the solution."""
     resp = clean_reply(await call_groq(prompt, temperature=0.6, max_tokens=80))
     return resp or FALLBACK_HINT
 
 
-async def generate_newspaper_article(case: dict, correct: bool, accused_name: str, language: str) -> str:
-    if correct:
-        outcome = f"Scotland Yard correctly arrested {accused_name}, the true culprit."
-    else:
-        outcome = f"Scotland Yard wrongly arrested {accused_name}, while the real culprit remains free."
+def _outcome_key(outcome) -> str:
+    if isinstance(outcome, bool):
+        return "solved" if outcome else "wrong_arrest"
+    key = str(outcome or "").strip().lower()
+    return key if key in OUTCOME_BRIEFS else "abandoned"
+
+
+async def generate_newspaper_article(case, outcome, accused_name: str, language: str) -> str:
+    key = _outcome_key(outcome)
+    title = case.get("title", "The Unsolved Case")
+    accused = accused_name or "the suspect"
+
+    facts = f"Incident: {case.get('incident_summary', '')}"
+    if key == "solved":
+        solution = (case.get("solution") or {}).get("summary", "")
+        facts += f"\nWhat really happened: {solution}"
+
     prompt = f"""Write a short 1890s-style newspaper report (max 70 words) for 'The Daily Call'.
-Case: {case.get('title')}
-What really happened: {case.get('solution', {}).get('summary')}
-Outcome: {outcome}
+Case: {title}
+Accused or named person: {accused}
+Facts available to the press:
+{facts}
+Outcome: {OUTCOME_BRIEFS[key]}
 Language: {language}
 Write only the article body. No markdown, no headline, no bullet points."""
+
     resp = clean_reply(await call_groq(prompt, temperature=0.7, max_tokens=150))
-    return resp or ""
+    if resp:
+        return resp
+    return OUTCOME_FALLBACKS[key].format(accused=accused, title=title)
