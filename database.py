@@ -14,16 +14,16 @@ if MONGO_URI:
             MONGO_URI,
             tls=True,
             tlsAllowInvalidCertificates=True,
-            serverSelectionTimeoutMS=1500
+            serverSelectionTimeoutMS=2000
         )
         client.admin.command('ping')
         db = client["detective_bot"]
         users_col = db["users"]
         cases_col = db["cases"]
         mongo_available = True
-        print("✅ MongoDB Connected & Active!", flush=True)
+        print("✅ MongoDB Connected and Active!", flush=True)
     except Exception as e:
-        print(f"⚡ MongoDB connection skipped ({e}). Using ultra-fast in-memory fallback.", flush=True)
+        print(f"⚠️ MongoDB fallback active: {e}", flush=True)
         mongo_available = False
 
 local_users = {}
@@ -39,9 +39,10 @@ def get_or_create_user(user_id: int, username: str = "Detective"):
                     "username": username,
                     "language": "en",
                     "rank": {"level": 1, "title": "Rookie Gumshoe", "xp": 0},
-                    "deduction_points": 3,
+                    "deduction_points": 5,
                     "stats": {"solved": 0, "failed": 0},
-                    "current_case_id": None
+                    "current_case_id": None,
+                    "played_cases": []
                 }
                 users_col.insert_one(user)
             return user
@@ -54,9 +55,10 @@ def get_or_create_user(user_id: int, username: str = "Detective"):
             "username": username,
             "language": "en",
             "rank": {"level": 1, "title": "Rookie Gumshoe", "xp": 0},
-            "deduction_points": 3,
+            "deduction_points": 5,
             "stats": {"solved": 0, "failed": 0},
-            "current_case_id": None
+            "current_case_id": None,
+            "played_cases": []
         }
     return local_users[user_id]
 
@@ -89,6 +91,31 @@ def get_case(case_id: str):
             pass
     return local_cases.get(case_id)
 
+def get_unplayed_case(user_id: int, mode: str, theme: str):
+    user = get_or_create_user(user_id)
+    played = user.get("played_cases", [])
+
+    query = {
+        "_id": {"$nin": played},
+        "mode": mode
+    }
+    if theme != "all":
+        query["theme"] = theme
+
+    if mongo_available and cases_col is not None:
+        try:
+            c = cases_col.find_one(query)
+            if c:
+                return c
+        except Exception:
+            pass
+
+    for cid, c in local_cases.items():
+        if cid not in played and c.get("mode") == mode:
+            if theme == "all" or c.get("theme") == theme:
+                return c
+    return None
+
 def update_user(user_id: int, update_dict: dict):
     if mongo_available and users_col is not None:
         try:
@@ -105,3 +132,8 @@ def update_user(user_id: int, update_dict: dict):
             elif len(keys) == 2:
                 sub = local_users[user_id].setdefault(keys[0], {})
                 sub[keys[1]] = sub.get(keys[1], 0) + v
+        if "$addToSet" in update_dict:
+            for k, v in update_dict["$addToSet"].items():
+                arr = local_users[user_id].setdefault(k, [])
+                if v not in arr:
+                    arr.append(v)
