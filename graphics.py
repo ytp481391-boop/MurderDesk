@@ -2,7 +2,9 @@
 graphics.py - Pillow rendering for MurderDesk.
 
 Public API (matches bot.py):
-    await fetch_portrait(url)                                             -> bytes | None
+    await fetch_portrait(url, max_wait=...)                               -> bytes | None
+    await check_image_service(url)                                        -> (bool, str)
+    image_cooldown_seconds()                                              -> int
     build_investigation_wall(case_title, suspects, clues, portraits=None) -> bytes (PNG)
     build_newspaper(masthead, headline, subheadline, body, dateline="")   -> bytes (PNG)
 
@@ -17,6 +19,8 @@ asyncio.to_thread() from async code.
 import asyncio
 import io
 import random
+import re
+import time
 
 import aiohttp
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -28,8 +32,13 @@ MAX_WALL_SUSPECTS = 5
 MAX_WALL_CLUES = 6
 
 PORTRAIT_TIMEOUT = 60
-PORTRAIT_ATTEMPTS = 2
 HTTP_HEADERS = {"User-Agent": "MurderDesk/1.0"}
+
+# Pollinations free tier: 1 image every 45 seconds per network.
+MIN_IMAGE_INTERVAL = 46
+# If the next free slot is further away than this, skip the image and send text.
+MAX_IMAGE_WAIT = 12
+DEFAULT_RETRY_AFTER = {402: 45, 429: 45, 503: 15}
 
 INK = (38, 30, 22, 255)
 PIN_RED = (190, 25, 30, 255)
@@ -37,6 +46,7 @@ STRING_RED = (185, 22, 30, 255)
 
 _portrait_cache: dict = {}
 _font_cache: dict = {}
+_next_image_slot = 0.0   # monotonic time when the next image request may start
 
 _FONT_CANDIDATES = {
     "serif_bold": ["DejaVuSerif-Bold.ttf", "timesbd.ttf", "LiberationSerif-Bold.ttf", "georgiab.ttf"],
@@ -114,11 +124,56 @@ def _to_png(img):
 
 
 # ---------------------------------------------------------------------------
-# Portraits
+# Image requests (rate limited)
 # ---------------------------------------------------------------------------
 
-async def fetch_portrait(url, timeout=PORTRAIT_TIMEOUT):
-    """Download an image. Returns bytes, or None after logging the reason for failure."""
+def image_cooldown_seconds() -> int:
+    """Seconds until the next image request is allowed. 0 means a request can go now."""
+    return max(0, int(_next_image_slot - time.monotonic()))
+
+
+def _reserve_image_slot(max_wait: float):
+    """Reserve the next request slot. Returns the seconds to wait, or None if the wait exceeds max_wait."""
+    global _next_image_slot
+    now = time.monotonic()
+    start = max(now, _next_image_slot)
+    wait = start - now
+    if wait > max_wait:
+        return None
+    _next_image_slot = start + MIN_IMAGE_INTERVAL
+    return wait
+
+
+def _parse_retry_after(body: str, status: int) -> float:
+    match = re.search(r"Retry after (\d+)", body or "")
+    if match:
+        return float(match.group(1)) + 2
+    return float(DEFAULT_RETRY_AFTER.get(status, 30))
+
+
+async def _download(url: str, timeout: float):
+    """Single download attempt, no retries. Returns (bytes | None, reason)."""
+    global _next_image_slot
+    try:
+        client_timeout = aiohttp.ClientTimeout(total=timeout)
+        async with aiohttp.ClientSession(timeout=client_timeout, headers=HTTP_HEADERS) as session:
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    data = await resp.read()
+                    if data:
+                        return data, "OK"
+                    return None, "empty response"
+                body = (await resp.text())[:150]
+                if resp.status in (402, 429, 503):
+                    retry = _parse_retry_after(body, resp.status)
+                    _next_image_slot = max(_next_image_slot, time.monotonic() + retry)
+                return None, f"HTTP {resp.status}: {body}"
+    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        return None, f"{type(e).__name__}: {e}"
+
+
+async def fetch_portrait(url, timeout=PORTRAIT_TIMEOUT, max_wait=MAX_IMAGE_WAIT):
+    """Return image bytes, or None if the image is cached-missing, rate limited or failed."""
     if not url:
         return None
 
@@ -126,30 +181,35 @@ async def fetch_portrait(url, timeout=PORTRAIT_TIMEOUT):
     if cached:
         return cached
 
-    for attempt in range(1, PORTRAIT_ATTEMPTS + 1):
-        try:
-            client_timeout = aiohttp.ClientTimeout(total=timeout)
-            async with aiohttp.ClientSession(timeout=client_timeout, headers=HTTP_HEADERS) as session:
-                async with session.get(url) as resp:
-                    if resp.status == 200:
-                        data = await resp.read()
-                        if data:
-                            if len(_portrait_cache) >= MAX_CACHED_PORTRAITS:
-                                _portrait_cache.pop(next(iter(_portrait_cache)))
-                            _portrait_cache[url] = data
-                            return data
-                        print(f"⚠️ Image empty response (attempt {attempt})", flush=True)
-                    else:
-                        body = (await resp.text())[:150]
-                        print(f"⚠️ Image HTTP {resp.status} (attempt {attempt}): {body}", flush=True)
-        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-            print(f"⚠️ Image fetch error (attempt {attempt}): {type(e).__name__}: {e}", flush=True)
+    wait = _reserve_image_slot(max_wait)
+    if wait is None:
+        print(f"⚠️ Image skipped: provider cooldown ({image_cooldown_seconds()}s left)", flush=True)
+        return None
+    if wait > 0:
+        await asyncio.sleep(wait)
 
-        if attempt < PORTRAIT_ATTEMPTS:
-            await asyncio.sleep(2)
+    data, reason = await _download(url, timeout)
+    if data:
+        if len(_portrait_cache) >= MAX_CACHED_PORTRAITS:
+            _portrait_cache.pop(next(iter(_portrait_cache)))
+        _portrait_cache[url] = data
+        return data
 
+    print(f"⚠️ Image failed: {reason}", flush=True)
     return None
 
+
+async def check_image_service(url, timeout=PORTRAIT_TIMEOUT):
+    """Owner diagnostic. Returns (ok, message). Uses one image slot if one is free."""
+    if _reserve_image_slot(0) is None:
+        return False, f"rate limited, next slot in {image_cooldown_seconds()}s"
+    data, reason = await _download(url, timeout)
+    return (data is not None), ("OK" if data else reason)
+
+
+# ---------------------------------------------------------------------------
+# Image processing
+# ---------------------------------------------------------------------------
 
 def _cover(img, size):
     """Scale and centre-crop an image to fill size exactly."""
