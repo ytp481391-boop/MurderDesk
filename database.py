@@ -23,11 +23,12 @@ if MONGO_URI:
         mongo_available = True
         print("✅ MongoDB Connected and Active!", flush=True)
     except Exception as e:
-        print(f"⚠️ MongoDB connection bypassed ({e}). Using in-memory database.", flush=True)
+        print(f"⚠️ MongoDB connection bypassed ({e}). Using in-memory fallback.", flush=True)
         mongo_available = False
 
 local_users = {}
 local_cases = {}
+pending_case_candidates = {}
 
 def get_or_create_user(user_id: int, username: str = "Detective"):
     if mongo_available and users_col is not None:
@@ -137,3 +138,9 @@ def update_user(user_id: int, update_dict: dict):
                 arr = local_users[user_id].setdefault(k, [])
                 if v not in arr:
                     arr.append(v)
+
+def set_pending_cases(owner_id: int, candidates: list):
+    pending_case_candidates[owner_id] = candidates
+
+def get_pending_cases(owner_id: int):
+    return pending_case_candidates.get(owner_id, [])
