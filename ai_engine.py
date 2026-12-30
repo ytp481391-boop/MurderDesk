@@ -9,23 +9,28 @@ import urllib.parse
 import aiohttp
 
 GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
-GROQ_MODEL = (os.getenv("GROQ_MODEL") or "llama-3.1-8b-instant").strip()
+GROQ_MODEL = (os.getenv("GROQ_MODEL") or "openai/gpt-oss-20b").strip()
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
 RETRYABLE_STATUS = (429, 500, 502, 503, 504)
 
-# Model in use. Starts as GROQ_MODEL and switches automatically if Groq rejects it
-# with model_not_found and the key has access to a different chat model.
+# Model currently in use. Starts as GROQ_MODEL and moves to another model
+# from the key's model list if Groq rejects it.
 ACTIVE_MODEL = GROQ_MODEL
+_unusable_models = set()
+
 PREFERRED_MODELS = [
-    "llama-3.1-8b-instant",
+    "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
     "llama-3.3-70b-versatile",
-    "llama3-8b-8192",
-    "llama3-70b-8192",
-    "gemma2-9b-it",
-    "mixtral-8x7b-32768",
+    "llama-3.1-8b-instant",
+    "allam-2-7b",
 ]
-NON_CHAT_KEYWORDS = ("whisper", "guard", "tts", "embed", "vision", "distil")
+NON_CHAT_KEYWORDS = (
+    "whisper", "guard", "tts", "embed", "vision", "distil",
+    "orpheus", "canopylabs", "safeguard", "moderation",
+)
+MODEL_REJECTED_MARKERS = ("model_not_found", "does not exist", "terms acceptance", "decommissioned")
 
 THEME_STYLES = {
     "victorian": "1890s Victorian London noir, dark gaslamp cobblestone street, gritty vintage illustration, dramatic lighting",
@@ -168,6 +173,46 @@ def no_clue_reply(action: str, location_name: str = "") -> str:
     return NO_CLUE_LINES[idx]
 
 
+def _is_chat_model(model_id: str) -> bool:
+    lower = model_id.lower()
+    return not any(k in lower for k in NON_CHAT_KEYWORDS)
+
+
+def _is_reasoning_model(model_id: str) -> bool:
+    return model_id.lower().startswith("openai/gpt-oss")
+
+
+def _build_payload(model: str, prompt: str, temperature: float, max_tokens):
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": temperature,
+    }
+    if max_tokens:
+        if _is_reasoning_model(model):
+            # Reasoning models spend part of the token budget thinking before they answer.
+            payload["max_tokens"] = max(max_tokens * 4, 600)
+            payload["reasoning_effort"] = "low"
+        else:
+            payload["max_tokens"] = max_tokens
+    return payload
+
+
+def _extract_content(body: str) -> str:
+    try:
+        data = json.loads(body)
+        return (data["choices"][0]["message"].get("content") or "").strip()
+    except (ValueError, KeyError, IndexError, TypeError):
+        return ""
+
+
+def _is_model_rejection(status: int, body: str) -> bool:
+    if status not in (400, 404):
+        return False
+    lower = body.lower()
+    return any(marker in lower for marker in MODEL_REJECTED_MARKERS)
+
+
 async def list_groq_models():
     """Return (model_ids, error). model_ids is the list of models this key can see."""
     if not GROQ_API_KEY:
@@ -187,19 +232,20 @@ async def list_groq_models():
         return [], f"{type(e).__name__}: {e}"
 
 
-async def _pick_available_model():
-    """Choose a chat model the key can use from the model list. Returns None if nothing suitable."""
+async def _pick_model(exclude: set):
+    """Choose the best chat model the key can see, skipping models already rejected."""
     ids, error = await list_groq_models()
     if not ids:
         print(f"⚠️ Could not list Groq models: {error}", flush=True)
         return None
-    for model in PREFERRED_MODELS:
-        if model in ids:
-            return model
+    ordered = []
+    for model in [GROQ_MODEL] + PREFERRED_MODELS:
+        if model in ids and model not in exclude and model not in ordered:
+            ordered.append(model)
     for model in ids:
-        if not any(k in model.lower() for k in NON_CHAT_KEYWORDS):
-            return model
-    return None
+        if model not in exclude and model not in ordered and _is_chat_model(model):
+            ordered.append(model)
+    return ordered[0] if ordered else None
 
 
 async def _groq_chat(prompt: str, temperature: float = 0.8, max_tokens: int = None, timeout_s: int = 30):
@@ -213,49 +259,45 @@ async def _groq_chat(prompt: str, temperature: float = 0.8, max_tokens: int = No
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
     timeout = aiohttp.ClientTimeout(total=timeout_s)
     last_error = "unknown error"
-    switched = False
+    retries = 0
+    switches = 0
 
-    for attempt in range(1, 4):
-        payload = {
-            "model": ACTIVE_MODEL,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": temperature,
-        }
-        if max_tokens:
-            payload["max_tokens"] = max_tokens
-
+    while True:
+        model = ACTIVE_MODEL
+        payload = _build_payload(model, prompt, temperature, max_tokens)
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.post(GROQ_URL, headers=headers, json=payload) as resp:
                     body = await resp.text()
                     if resp.status == 200:
-                        data = json.loads(body)
-                        content = (data["choices"][0]["message"]["content"] or "").strip()
+                        content = _extract_content(body)
                         if content:
                             return content, ""
-                        last_error = "empty response from model"
+                        last_error = f"empty response from {model}"
                     else:
-                        last_error = f"HTTP {resp.status} ({ACTIVE_MODEL}): {body[:200]}"
-                        print(f"⚠️ Groq {last_error} (attempt {attempt})", flush=True)
+                        last_error = f"HTTP {resp.status} ({model}): {body[:200]}"
+                        print(f"⚠️ Groq {last_error}", flush=True)
 
-                        if resp.status == 404 and "model_not_found" in body and not switched:
-                            switched = True
-                            new_model = await _pick_available_model()
-                            if new_model and new_model != ACTIVE_MODEL:
+                        if _is_model_rejection(resp.status, body) and switches < 4:
+                            switches += 1
+                            _unusable_models.add(model)
+                            new_model = await _pick_model(_unusable_models)
+                            if new_model:
                                 print(f"ℹ️ Switching Groq model to {new_model}", flush=True)
                                 ACTIVE_MODEL = new_model
                                 continue
+                            return "", last_error
 
                         if resp.status not in RETRYABLE_STATUS:
                             return "", last_error
         except Exception as e:
             last_error = f"{type(e).__name__}: {e}"
-            print(f"⚠️ Groq request error (attempt {attempt}): {last_error}", flush=True)
+            print(f"⚠️ Groq request error: {last_error}", flush=True)
 
-        if attempt < 3:
-            await asyncio.sleep(2)
-
-    return "", last_error
+        retries += 1
+        if retries >= 3:
+            return "", last_error
+        await asyncio.sleep(2)
 
 
 async def call_groq(prompt: str, temperature: float = 0.8, max_tokens: int = None) -> str:
@@ -266,7 +308,7 @@ async def call_groq(prompt: str, temperature: float = 0.8, max_tokens: int = Non
 async def run_diagnostics(neon_status: bool) -> dict:
     t0 = time.time()
     text, error = await _groq_chat(
-        "Reply with exactly one word: ONLINE", temperature=0, max_tokens=5, timeout_s=20
+        "Reply with exactly one word: ONLINE", temperature=0, max_tokens=60, timeout_s=30
     )
     dt = round(time.time() - t0, 2)
     ok = bool(text) and "ONLINE" in text.upper()
@@ -277,8 +319,7 @@ async def run_diagnostics(neon_status: bool) -> dict:
         ids, list_error = await list_groq_models()
         if ids:
             listed = ", ".join(sorted(ids))[:900]
-            reply = (f"{ACTIVE_MODEL} failed: {error}\n"
-                     f"Models this key can see ({len(ids)}): {listed}")
+            reply = f"{ACTIVE_MODEL} failed: {error}\nModels this key can see ({len(ids)}): {listed}"
         else:
             reply = f"{ACTIVE_MODEL} failed: {error}\nModel list also failed: {list_error}"[:600]
 
