@@ -1,12 +1,13 @@
 import os
 import json
+import random
 import urllib.parse
 from groq import AsyncGroq
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 groq_client = AsyncGroq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
-# Universal fast model available on all Groq free accounts
+# Ultra-fast model available on all Groq accounts
 AI_MODEL = "llama-3.1-8b-instant"
 
 THEME_STYLES = {
@@ -18,61 +19,66 @@ THEME_STYLES = {
     "scifi": "Abandoned deep space station corridor, flickering emergency lights, cold sci-fi atmosphere"
 }
 
-def generate_image_url(prompt: str, theme: str = "victorian") -> str:
-    style = THEME_STYLES.get(theme, "noir mystery illustration")
-    full_prompt = f"{prompt}, {style}, 8k quality, masterpiece"
+def generate_image_url(prompt: str, theme: str = "victorian", is_newspaper: bool = False) -> str:
+    if is_newspaper:
+        full_prompt = f"Vintage yellowed newspaper front page clipping, dramatic headline, vintage print, gritty archive document, {prompt}"
+    else:
+        style = THEME_STYLES.get(theme, "noir mystery illustration")
+        full_prompt = f"{prompt}, {style}, highly detailed, cinematic, atmospheric"
+    
     encoded = urllib.parse.quote(full_prompt)
-    return f"https://image.pollinations.ai/prompt/{encoded}?width=800&height=500&nologo=true"
+    seed = random.randint(1, 999999)
+    return f"https://image.pollinations.ai/prompt/{encoded}?width=800&height=500&model=turbo&nologo=true&seed={seed}"
 
 DEFAULT_FALLBACK_CASE = {
-    "title": "The Vanishing at the Office",
-    "introduction": "An unsettling silence hangs over the scene. The room was left in disarray.",
+    "title": "The Vanishing at Blackwood Manor",
+    "introduction": "Rain lashes against the stained glass windows. Lord Blackwood's study door was found locked from inside.",
+    "is_real_case": False,
+    "historical_context": None,
     "locations": [
         {
             "id": "loc_1",
-            "name": "The Private Office",
-            "description": "Rain taps against the tall sash window. An unfinished letter rests beside a knocked-over inkwell.",
-            "image_prompt": "Victorian study room, dark desk, candle, rain outside",
-            "key_clues": ["A torn letter with encrypted handwriting"],
+            "name": "The Private Study",
+            "description": "Candles flicker in the draft. An overturned silver goblet stains the Persian rug crimson.",
+            "image_prompt": "Victorian dark study room, overturned goblet, antique mahogany desk, rainy window",
             "inspections": [
-                {"button_text": "Examine the Desk Drawer", "clue": "A hidden drawer containing a brass key."},
-                {"button_text": "Inspect the Bookshelf", "clue": "A hollowed-out book containing a pocket ledger."}
+                {"button_text": "Examine the Desk Drawer", "clue": "A hidden compartment containing a burnt telegram."},
+                {"button_text": "Inspect the Silver Goblet", "clue": "Traces of bitter-scented white powder along the rim."}
             ]
         },
         {
             "id": "loc_2",
-            "name": "The Back Alley",
-            "description": "Cold fog clings to the wet cobblestones behind the building.",
-            "image_prompt": "Dark foggy Victorian cobblestone alleyway at night",
-            "key_clues": ["Muddy footprints leading toward the river"],
+            "name": "The Foggy Courtyard",
+            "description": "Wet gravel and thick mist obscure the carriage tracks leading to the locked iron gates.",
+            "image_prompt": "Victorian manor courtyard, dense fog, iron gates, cobblestone path at night",
             "inspections": [
-                {"button_text": "Search the Garbage Bin", "clue": "A discarded signet ring stained with oil."}
+                {"button_text": "Inspect Carriage Tracks", "clue": "One set of wheel ruts is drastically deeper than the other."}
             ]
         }
     ],
     "suspects": [
         {
             "id": "suspect_1",
-            "name": "Silas Vance",
-            "role": "Chief Clerk",
-            "personality": "Nervous, keeps adjusting his spectacles, avoids eye contact.",
-            "alibi": "Claims he was at the archives all evening.",
+            "name": "Jonathan Vance",
+            "role": "The Secretary",
+            "personality": "Twitches his fingers nervously and checks his pocket watch repeatedly.",
+            "alibi": "Claims he was cataloging ledgers in the library.",
             "is_guilty": True,
-            "motive": "Was embezzling funds and was about to be audited."
+            "motive": "Was caught forging the family will and stood to lose everything."
         },
         {
             "id": "suspect_2",
-            "name": "Evelyn Reed",
-            "role": "Business Partner",
-            "personality": "Cold, calculated, speaks with sharp precision.",
-            "alibi": "Was dining with clients across town.",
+            "name": "Lady Clara",
+            "role": "The Heiress",
+            "personality": "Aloof, disdainful, answers questions with icy brevity.",
+            "alibi": "Was taking tea in the drawing room.",
             "is_guilty": False,
             "motive": "None"
         }
     ],
     "solution": {
         "culprit_id": "suspect_1",
-        "summary": "Silas Vance staged the disappearance after discovering the audit ledgers."
+        "summary": "Jonathan Vance slipped poison into the goblet before attempting to destroy the incriminating ledger."
     }
 }
 
@@ -80,62 +86,75 @@ async def generate_case_dossier(theme: str, mode: str, language: str, rank_level
     if not groq_client:
         return DEFAULT_FALLBACK_CASE
 
-    sys_prompt = f"""You are a master mystery RPG architect. 
-Generate a complete structured mystery case in JSON format.
+    is_real = (mode == "real_life")
+    
+    sys_prompt = f"""You are a master mystery game architect.
+Generate a complete interactive mystery dossier in JSON format.
 Language: {language}
 Theme: {theme}
-Mode: {mode} (If 'real_life', adapt a famous historical/real cold case. If 'fictional', invent an original story).
+Is Real Historical Case: {is_real}
 Difficulty Level: {rank_level}
+
+RULES:
+- If Is Real Historical Case is TRUE: Pick an authentic, famous real-life cold case or historical crime fitting the genre (e.g., Jack the Ripper, Mary Celeste, Black Dahlia, Lindbergh case, Hinterkaifeck, DB Cooper). You MUST populate the 'historical_context' object with real historical facts, year, location, and the genuine newspaper headline from that era.
+- If FALSE: Invent a completely original fictional murder mystery. Leave 'historical_context' as null.
 
 Output ONLY valid raw JSON with this exact structure (no markdown, no backticks):
 {{
   "title": "Case Title",
-  "introduction": "Introductory scene description.",
+  "introduction": "Atmospheric introduction to the crime scene.",
+  "is_real_case": {str(is_real).lower()},
+  "historical_context": {{
+    "real_name": "True Historical Case Name",
+    "year_and_place": "e.g., London, 1888",
+    "factual_synopsis": "2-3 sentences explaining the real-life historical incident and where this case is derived from.",
+    "newspaper_headline": "Authentic newspaper front page title (e.g., THE MORNING CHRONICLE: MYSTERY IN WHITECHAPEL)",
+    "newspaper_image_prompt": "Victorian front page newspaper with bold headline about the crime, sepia vintage paper"
+  }} if {str(is_real).lower()} else null,
   "locations": [
     {{
       "id": "loc_1",
-      "name": "Location 1 Name",
-      "description": "Atmospheric description.",
-      "image_prompt": "Visual prompt for image generation",
-      "key_clues": ["Clue 1"],
+      "name": "Primary Scene Name",
+      "description": "2-3 sentences describing the atmosphere and setting.",
+      "image_prompt": "Visual prompt for scene generation",
       "inspections": [
-        {{"button_text": "Inspect the Desk", "clue": "Found a torn burnt telegram"}}
+        {{"button_text": "Inspect the Desk", "clue": "Found a torn burnt letter"}},
+        {{"button_text": "Examine the Safe", "clue": "Found lockpick scratches"}}
       ]
     }},
     {{
       "id": "loc_2",
-      "name": "Location 2 Name",
-      "description": "Atmospheric description of location 2.",
-      "image_prompt": "Visual prompt for location 2",
-      "key_clues": ["Clue 2"],
+      "name": "Secondary Location Name",
+      "description": "Atmospheric description of secondary scene.",
+      "image_prompt": "Visual prompt for second location",
       "inspections": [
-        {{"button_text": "Search the Crate", "clue": "Found a bloodstained signet ring"}}
+        {{"button_text": "Search the Cabinet", "clue": "Found a blood-stained glove"}}
       ]
     }}
   ],
   "suspects": [
     {{
       "id": "suspect_1",
-      "name": "Full Name",
+      "name": "Full Suspect Name",
       "role": "Role / Relationship",
-      "personality": "Mannerisms and tone",
+      "personality": "Mannerisms and voice tone",
       "alibi": "Their excuse",
       "is_guilty": true,
-      "motive": "Hidden motive"
+      "motive": "Exact hidden motive"
     }},
     {{
       "id": "suspect_2",
       "name": "Second Suspect Name",
       "role": "Role",
-      "personality": "Tone",
-      "alibi": "Alibi",
+      "personality": "Behavior and tone",
+      "alibi": "Their excuse",
       "is_guilty": false,
       "motive": "None"
     }}
   ],
   "solution": {{
     "culprit_id": "suspect_1",
-    "summary": "Full conclusion explanation."
+    "summary": "Full conclusion solving the case and revealing the truth."
   }}
 }}"""
 
@@ -157,7 +176,7 @@ Output ONLY valid raw JSON with this exact structure (no markdown, no backticks)
 
 async def npc_dialogue_response(case_data: dict, npc_name: str, user_message: str, language: str) -> str:
     if not groq_client:
-        return "*Looks nervous and remains quiet.*"
+        return "*Looks at you nervously, fidgeting in silence.*"
     
     suspect_info = next((s for s in case_data.get("suspects", []) if s["name"].lower() == npc_name.lower()), None)
     
@@ -167,8 +186,7 @@ Personality: {suspect_info.get('personality', 'Reserved') if suspect_info else '
 Guilty: {suspect_info.get('is_guilty', False) if suspect_info else False}
 Language: {language}
 
-Maintain your persona strictly. React realistically to the detective's questions. 
-Keep your response under 3 sentences. Include physical actions in *asterisks*."""
+React realistically to the detective. Keep your response under 3 sentences. Include physical actions in *asterisks*."""
 
     try:
         response = await groq_client.chat.completions.create(
@@ -183,18 +201,18 @@ Keep your response under 3 sentences. Include physical actions in *asterisks*.""
         return response.choices[0].message.content
     except Exception as e:
         print(f"❌ Error in NPC chat: {e}", flush=True)
-        return "*Glances around nervously, unwilling to speak further.*"
+        return "*Glances away, refusing to say another word.*"
 
 async def get_ai_hint(case_data: dict, language: str) -> str:
     if not groq_client:
-        return "Search the current scene carefully for unnoticed clues."
+        return "Examine the remaining items in the room for overlooked clues."
     
     prompt = f"""You are the Detective's intuition. 
 Case: {case_data.get('title')}
 Solution Culprit: {case_data.get('solution', {}).get('culprit_id')}
 Language: {language}
 
-Provide a subtle, atmospheric one-sentence deduction hint."""
+Provide a subtle, atmospheric one-sentence deduction hint without revealing the culprit directly."""
 
     try:
         response = await groq_client.chat.completions.create(
@@ -206,4 +224,4 @@ Provide a subtle, atmospheric one-sentence deduction hint."""
         return response.choices[0].message.content
     except Exception as e:
         print(f"❌ Error getting AI hint: {e}", flush=True)
-        return "Trust your instincts and cross-examine the clues you have already gathered."
+        return "Trust your instincts and cross-examine the clues you have collected."
