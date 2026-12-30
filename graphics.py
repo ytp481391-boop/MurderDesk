@@ -1,340 +1,411 @@
-import io
-import math
-import random
-import re
+"""
+graphics.py - Pillow rendering for MurderDesk.
+
+Public API (matches bot.py):
+    await fetch_portrait(url)                                             -> bytes | None
+    build_investigation_wall(case_title, suspects, clues, portraits=None) -> bytes (PNG)
+    build_newspaper(masthead, headline, subheadline, body, dateline="")   -> bytes (PNG)
+
+suspects:  list of dicts with "name" and "role" keys
+clues:     list of strings (only evidence the player has discovered)
+portraits: dict mapping suspect name -> image bytes (or None)
+
+build_investigation_wall and build_newspaper are synchronous. Call them with
+asyncio.to_thread() from async code.
+"""
+
 import asyncio
+import io
+import random
 
 import aiohttp
-from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-import ai_engine as ai
+WALL_SIZE = (1280, 900)
+PAPER_SIZE = (900, 1200)
+MAX_CACHED_PORTRAITS = 64
+MAX_WALL_SUSPECTS = 5
+MAX_WALL_CLUES = 6
 
-WALL_W = 1200
-PAPER_W, PAPER_H = 900, 1200
-INK = (35, 25, 18)
-RED = (176, 26, 26)
-NAME_TITLES = {"lord", "lady", "sir", "dr", "mrs", "mr", "miss", "the", "and"}
+PORTRAIT_TIMEOUT = 60
+PORTRAIT_ATTEMPTS = 2
+HTTP_HEADERS = {"User-Agent": "MurderDesk/1.0"}
 
-NEWS_FALLBACK = {
-    "wrong": "Scotland Yard has detained a suspect, but the evidence is thin and the city is uneasy. Investigators continue their inquiries.",
-    "unsolved": "No arrest has been made. The killer remains unknown and the case stays open.",
+INK = (38, 30, 22, 255)
+PIN_RED = (190, 25, 30, 255)
+STRING_RED = (185, 22, 30, 255)
+
+_portrait_cache: dict = {}
+_font_cache: dict = {}
+
+_FONT_CANDIDATES = {
+    "serif_bold": ["DejaVuSerif-Bold.ttf", "timesbd.ttf", "LiberationSerif-Bold.ttf", "georgiab.ttf"],
+    "serif": ["DejaVuSerif.ttf", "times.ttf", "LiberationSerif-Regular.ttf", "georgia.ttf"],
 }
 
-_portrait_cache = {}
-_font_cache = {}
 
+# ---------------------------------------------------------------------------
+# Fonts and text helpers
+# ---------------------------------------------------------------------------
 
-def load_font(size: int):
-    if size not in _font_cache:
+def _font(style: str, size: int):
+    key = (style, size)
+    if key in _font_cache:
+        return _font_cache[key]
+
+    font = None
+    for name in _FONT_CANDIDATES.get(style, []):
         try:
-            _font_cache[size] = ImageFont.load_default(size=size)
+            font = ImageFont.truetype(name, size)
+            break
+        except OSError:
+            continue
+
+    if font is None:
+        try:
+            font = ImageFont.load_default(size=size)
         except TypeError:
-            _font_cache[size] = ImageFont.load_default()
-    return _font_cache[size]
+            font = ImageFont.load_default()
+
+    _font_cache[key] = font
+    return font
 
 
-def fonts() -> dict:
-    return {
-        "tiny": load_font(15), "small": load_font(17), "head_s": load_font(22),
-        "note": load_font(19), "title": load_font(28),
-        "mast": load_font(84), "sub": load_font(18), "head": load_font(50),
-        "cap": load_font(18), "body": load_font(22), "foot": load_font(16),
-    }
+def _text_size(draw, text, font):
+    left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
+    return right - left, bottom - top
 
 
-def wrap(draw, text, font, max_width):
-    lines, cur = [], ""
-    for word in str(text or "").split():
-        trial = f"{cur} {word}".strip()
-        if draw.textlength(trial, font=font) <= max_width:
-            cur = trial
+def _fit_text(draw, text, font, max_w):
+    """Return text unchanged if it fits, otherwise trim it and add '...'."""
+    if _text_size(draw, text, font)[0] <= max_w:
+        return text
+    return _truncate(draw, text, font, max_w)
+
+
+def _truncate(draw, text, font, max_w):
+    """Trim text so that text + '...' fits within max_w."""
+    while text and _text_size(draw, text + "...", font)[0] > max_w:
+        text = text[:-1]
+    return text.rstrip() + "..."
+
+
+def _wrap_pixels(draw, text, font, max_w):
+    words = (text or "").split()
+    lines = []
+    current = ""
+    for word in words:
+        trial = f"{current} {word}".strip()
+        if _text_size(draw, trial, font)[0] <= max_w:
+            current = trial
         else:
-            if cur:
-                lines.append(cur)
-            cur = word
-    if cur:
-        lines.append(cur)
+            if current:
+                lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
     return lines
 
 
-def center_text(draw, cx, y, text, font, fill):
-    w = draw.textlength(text, font=font)
-    draw.text((cx - w / 2, y), text, font=font, fill=fill)
+def _to_png(img):
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
 
 
-def name_tokens(name: str) -> set:
-    return {w.lower() for w in re.findall(r"[A-Za-z]+", name or "")
-            if len(w) > 3 and w.lower() not in NAME_TITLES}
+# ---------------------------------------------------------------------------
+# Portraits
+# ---------------------------------------------------------------------------
 
+async def fetch_portrait(url, timeout=PORTRAIT_TIMEOUT):
+    """Download an image. Returns bytes, or None after logging the reason for failure."""
+    if not url:
+        return None
 
-async def fetch_image_bytes(url: str):
-    timeout = aiohttp.ClientTimeout(total=60)
-    for attempt in (1, 2):
+    cached = _portrait_cache.get(url)
+    if cached:
+        return cached
+
+    for attempt in range(1, PORTRAIT_ATTEMPTS + 1):
         try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
+            client_timeout = aiohttp.ClientTimeout(total=timeout)
+            async with aiohttp.ClientSession(timeout=client_timeout, headers=HTTP_HEADERS) as session:
                 async with session.get(url) as resp:
                     if resp.status == 200:
                         data = await resp.read()
-                        if len(data) > 1000:
+                        if data:
+                            if len(_portrait_cache) >= MAX_CACHED_PORTRAITS:
+                                _portrait_cache.pop(next(iter(_portrait_cache)))
+                            _portrait_cache[url] = data
                             return data
-                    print(f"⚠️ Image HTTP {resp.status} (attempt {attempt})", flush=True)
-        except Exception as e:
-            print(f"⚠️ Image fetch error (attempt {attempt}): {e}", flush=True)
-        await asyncio.sleep(1)
+                        print(f"⚠️ Image empty response (attempt {attempt})", flush=True)
+                    else:
+                        body = (await resp.text())[:150]
+                        print(f"⚠️ Image HTTP {resp.status} (attempt {attempt}): {body}", flush=True)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            print(f"⚠️ Image fetch error (attempt {attempt}): {type(e).__name__}: {e}", flush=True)
+
+        if attempt < PORTRAIT_ATTEMPTS:
+            await asyncio.sleep(2)
+
     return None
 
 
-async def get_portrait_bytes(case: dict, suspect: dict):
-    """Cached per case + suspect, so the same face shows on the wall, in interrogation and in the paper."""
-    key = (case.get("_id"), suspect.get("id"))
-    if key in _portrait_cache:
-        return _portrait_cache[key]
-    appearance = suspect.get("appearance") or f"{suspect.get('gender', 'male')} suspect in period attire"
-    url = ai.generate_image_url(f"{appearance}, {suspect.get('personality', '')}",
-                                case.get("theme", "victorian"), mode="portrait")
-    data = await fetch_image_bytes(url)
-    if data:
-        _portrait_cache[key] = data
-    return data
+def _cover(img, size):
+    """Scale and centre-crop an image to fill size exactly."""
+    tw, th = size
+    w, h = img.size
+    scale = max(tw / w, th / h)
+    resized = img.resize((max(tw, int(w * scale) + 1), max(th, int(h * scale) + 1)), Image.LANCZOS)
+    left = (resized.width - tw) // 2
+    top = (resized.height - th) // 2
+    return resized.crop((left, top, left + tw, top + th))
 
 
-def open_image(data: bytes):
-    try:
-        return Image.open(io.BytesIO(data)).convert("RGB")
-    except Exception:
-        return None
-
-
-def placeholder_portrait(size):
-    img = Image.new("RGB", size, (55, 55, 62))
+def _placeholder(size):
+    w, h = size
+    img = Image.new("RGB", size, (120, 120, 128))
     d = ImageDraw.Draw(img)
-    center_text(d, size[0] / 2, size[1] / 2 - 85, "?", load_font(170), (150, 150, 160))
+    d.ellipse((int(w * 0.30), int(h * 0.15), int(w * 0.70), int(h * 0.55)), fill=(60, 60, 66))
+    d.ellipse((int(w * 0.10), int(h * 0.55), int(w * 0.90), int(h * 1.20)), fill=(60, 60, 66))
     return img
 
 
-def cork_background(w: int, h: int):
-    img = Image.new("RGB", (w, h), (150, 104, 62))
-    d = ImageDraw.Draw(img)
-    rnd = random.Random(42)
-    shades = [(118, 78, 44), (172, 126, 82), (134, 92, 54), (186, 142, 98), (160, 115, 72)]
-    for _ in range(w * h // 35):
-        d.point((rnd.randrange(w), rnd.randrange(h)), fill=rnd.choice(shades))
-    return img.filter(ImageFilter.SMOOTH)
+def _load_portrait(data, size):
+    if data:
+        try:
+            img = Image.open(io.BytesIO(data)).convert("RGB")
+            return _cover(img, size)
+        except Exception:
+            pass
+    return _placeholder(size)
 
 
-def clipping(kicker: str, headline: str, body: str, f: dict):
-    w, h = 270, 190
-    card = Image.new("RGB", (w, h), (226, 214, 184))
+# ---------------------------------------------------------------------------
+# Investigation wall
+# ---------------------------------------------------------------------------
+
+def _cork_background(size):
+    base = Image.new("RGB", size, (176, 128, 84))
+    noise = Image.effect_noise(size, 60).convert("RGB")
+    return Image.blend(base, noise, 0.25).filter(ImageFilter.GaussianBlur(0.8))
+
+
+def _polaroid(name, role, portrait_bytes, photo):
+    card_w = photo + 28
+    card_h = photo + 28 + 74
+    card = Image.new("RGBA", (card_w, card_h), (246, 243, 232, 255))
+    card.paste(_load_portrait(portrait_bytes, (photo, photo)), (14, 14))
+
     d = ImageDraw.Draw(card)
-    d.text((12, 10), kicker.upper()[:34], font=f["tiny"], fill=(95, 65, 40))
-    y = 34
-    for line in wrap(d, headline.upper(), f["head_s"], w - 24)[:2]:
-        d.text((12, y), line, font=f["head_s"], fill=INK)
-        y += 27
-    y += 6
-    for line in wrap(d, body, f["tiny"], w - 24):
-        if y > h - 22:
-            break
-        d.text((12, y), line, font=f["tiny"], fill=(70, 50, 38))
-        y += 19
-    return card.convert("RGBA").rotate(random.uniform(-3, 3), resample=Image.BICUBIC,
-                                       expand=True, fillcolor=(0, 0, 0, 0))
+    name_font = _font("serif_bold", 21)
+    role_font = _font("serif", 16)
+    name = _fit_text(d, name or "Unknown", name_font, card_w - 16)
+    role = _fit_text(d, role or "", role_font, card_w - 16)
+
+    base_y = photo + 14
+    d.text((card_w // 2, base_y + 24), name, font=name_font, fill=(30, 25, 20, 255), anchor="mm")
+    d.text((card_w // 2, base_y + 50), role, font=role_font, fill=(80, 70, 60, 255), anchor="mm")
+    d.ellipse((card_w // 2 - 7, 3, card_w // 2 + 7, 17), fill=PIN_RED)
+    return card
 
 
-def sticky_note(location: str, finding: str, f: dict, width: int = 300):
-    d = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-    head = wrap(d, location.upper(), f["tiny"], width - 24)[:1]
-    body = wrap(d, finding, f["note"], width - 24)
-    if len(body) > 5:
-        body = body[:5]
-        body[-1] = body[-1].rstrip(" ,.") + "..."
-    height = max(150, 50 + len(body) * 24 + 18)
+def _note_image(text, size, font):
+    img = Image.new("RGBA", size, (250, 246, 222, 255))
+    d = ImageDraw.Draw(img)
+    pad_x = 16
+    top = 28
+    bottom_pad = 14
+    width = size[0] - 2 * pad_x
 
-    img = Image.new("RGB", (width, height), (255, 236, 112))
-    draw = ImageDraw.Draw(img)
-    if head:
-        draw.text((12, 26), head[0], font=f["tiny"], fill=(110, 85, 20))
-    for i, line in enumerate(body):
-        draw.text((12, 50 + i * 24), line, font=f["note"], fill=(25, 25, 70))
-    cx = int(width / 2)
-    draw.ellipse([cx - 7, 4, cx + 7, 18], fill=RED)
-    return img.convert("RGBA").rotate(random.uniform(-4, 4), resample=Image.BICUBIC,
-                                      expand=True, fillcolor=(0, 0, 0, 0))
+    line_h = _text_size(d, "Ag", font)[1] + 5
+    max_lines = max(1, (size[1] - top - bottom_pad) // line_h)
 
+    lines = _wrap_pixels(d, text, font, width)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        lines[-1] = _truncate(d, lines[-1], font, width)
 
-def polaroid(portrait_bytes, name: str, role: str, f: dict, size=(170, 170)):
-    img = open_image(portrait_bytes) if portrait_bytes else None
-    img = ImageOps.fit(img, size) if img is not None else placeholder_portrait(size)
-    frame = Image.new("RGB", (size[0] + 26, size[1] + 84), (246, 244, 236))
-    frame.paste(img, (13, 13))
-    d = ImageDraw.Draw(frame)
-    cx = frame.width / 2
-    center_text(d, cx, 13 + size[1] + 10, name[:22], f["small"], (30, 30, 30))
-    center_text(d, cx, 13 + size[1] + 38, role[:26], f["tiny"], (90, 90, 90))
-    d.ellipse([cx - 7, 2, cx + 7, 16], fill=RED)
-    return frame.convert("RGBA").rotate(random.uniform(-4, 4), resample=Image.BICUBIC,
-                                        expand=True, fillcolor=(0, 0, 0, 0))
+    y = top
+    for line in lines:
+        d.text((pad_x, y), line, font=font, fill=(35, 28, 20, 255))
+        y += line_h
+
+    d.ellipse((size[0] // 2 - 7, 6, size[0] // 2 + 7, 20), fill=PIN_RED)
+    return img
 
 
-def _render_wall(case: dict, portraits: list) -> bytes:
-    f = fonts()
-    suspects = case.get("suspects", [])
-    found = case.get("found_clues", [])
-    loc_names = {loc["id"]: loc["name"] for loc in case.get("locations", [])}
+def _paste_rotated(canvas, img, center, angle):
+    rot = img.rotate(angle, expand=True, resample=Image.BICUBIC)
 
-    rows = max(1, math.ceil(len(found) / 3))
-    W, H = WALL_W, 430 + rows * 200 + 10
-    canvas = cork_background(W, H)
+    shadow = Image.new("RGBA", rot.size, (0, 0, 0, 255))
+    shadow.putalpha(rot.split()[3].point(lambda a: a * 90 // 255))
+    shadow = shadow.filter(ImageFilter.GaussianBlur(5))
+
+    x = int(center[0] - rot.width / 2)
+    y = int(center[1] - rot.height / 2)
+    x = max(14, min(x, canvas.width - rot.width - 14))
+    y = max(14, min(y, canvas.height - rot.height - 14))
+
+    canvas.alpha_composite(shadow, (x + 6, y + 8))
+    canvas.alpha_composite(rot, (x, y))
+
+
+def build_investigation_wall(case_title, suspects, clues, portraits=None):
+    portraits = portraits or {}
+    W, H = WALL_SIZE
+    canvas = _cork_background(WALL_SIZE).convert("RGBA")
+
+    # Title plate
     d = ImageDraw.Draw(canvas)
+    title_font = _font("serif_bold", 42)
+    title = _fit_text(d, (case_title or "Unsolved Case").upper(), title_font, W - 140)
+    tw, th = _text_size(d, title, title_font)
+    plate_h = th + 26
+    plate = (W // 2 - tw // 2 - 36, 22, W // 2 + tw // 2 + 36, 22 + plate_h)
+    d.rectangle(plate, fill=(236, 228, 205, 255), outline=(60, 40, 25, 255), width=3)
+    d.text((W // 2, 22 + plate_h // 2), title, font=title_font, fill=(40, 25, 15, 255), anchor="mm")
 
-    # Title banner
-    d.rectangle([30, 18, W - 30, 86], fill=(242, 234, 212), outline=(90, 60, 30), width=3)
-    title = f"INVESTIGATION WALL: {case.get('title', 'Unsolved Case')}"
-    if len(title) > 62:
-        title = title[:59] + "..."
-    center_text(d, W / 2, 34, title, f["title"], INK)
+    suspects = list(suspects or [])[:MAX_WALL_SUSPECTS]
+    clues = [c for c in (clues or []) if c][:MAX_WALL_CLUES]
+    n = len(suspects)
+    photo = 200 if n <= 3 else 170
 
-    # Case clippings (never spoil the culprit)
-    c1 = clipping("The Daily Call", case.get("title", "Unsolved Case"), case.get("incident_date", ""), f)
-    c2 = clipping("Scene report", "Crime scene", case.get("incident_summary", ""), f)
-    canvas.paste(c1, (40, 105), c1)
-    canvas.paste(c2, (330, 118), c2)
+    # Layout
+    card_pos = [(int(W * (i + 1) / (n + 1)), 250) for i in range(n)]
 
-    # Suspect polaroids on the right
-    n = max(1, len(suspects))
-    region_x0, region_w = 640, W - 680
-    slot = region_w / n
-    suspect_centers = {}
-    for i, s in enumerate(suspects):
-        pol = polaroid(portraits[i] if i < len(portraits) else None,
-                       s.get("name", "Suspect"), s.get("role", ""), f)
-        cx = region_x0 + slot * (i + 0.5)
-        canvas.paste(pol, (int(cx - pol.width / 2), 115), pol)
-        suspect_centers[s["id"]] = (cx, 115 + pol.height / 2)
+    note_w, note_h = 290, 150
+    cols = 3
+    note_pos = []
+    for j in range(len(clues)):
+        row, col = divmod(j, cols)
+        note_pos.append((int(W * (col + 1) / (cols + 1)), 560 + row * 170))
 
-    # Sticky notes: real found evidence only
-    placements = []
-    for i, item in enumerate(found):
-        loc_name = loc_names.get(item.get("loc_id"), "Unknown location")
-        text = item.get("text", "")
-        note = sticky_note(loc_name, text, f)
-        x = 50 + (i % 3) * 390
-        y = 430 + (i // 3) * 200
-        center = (x + note.width / 2, y + note.height / 2)
-        placements.append((note, (x, y), center, text))
+    # Red string: suspects linked in a chain, and each clue tied to a suspect
+    d = ImageDraw.Draw(canvas)
+    for i in range(n - 1):
+        d.line([card_pos[i], card_pos[i + 1]], fill=STRING_RED, width=4)
+    if n:
+        for j, (nx, ny) in enumerate(note_pos):
+            sx, sy = card_pos[j % n]
+            d.line([(sx, sy), (nx, ny - note_h // 2 + 12)], fill=STRING_RED, width=4)
 
-    # Red string: link each note to the suspects it names, otherwise chain it to the previous note
-    for i, (_, _, center, text) in enumerate(placements):
-        words = set(re.findall(r"[a-z]+", text.lower()))
-        targets = [s for s in suspects if name_tokens(s.get("name", "")) & words]
-        if targets:
-            for s in targets:
-                d.line([center, suspect_centers[s["id"]]], fill=RED, width=4)
-        elif i > 0:
-            d.line([center, placements[i - 1][2]], fill=RED, width=3)
+    if not clues:
+        d.text((W // 2, 650), "No evidence logged yet.", font=_font("serif", 28),
+               fill=(235, 225, 200, 255), anchor="mm")
 
-    for note, (x, y), _, _ in placements:
-        canvas.paste(note, (x, y), note)
+    # Evidence notes
+    note_font = _font("serif", 19)
+    for j, (text, (nx, ny)) in enumerate(zip(clues, note_pos)):
+        note = _note_image(text, (note_w, note_h), note_font)
+        angle = random.Random(j * 7 + 3).uniform(-3, 3)
+        _paste_rotated(canvas, note, (nx, ny), angle)
 
-    if not found:
-        center_text(d, W / 2, 500, "No evidence pinned yet. Inspect the scenes and question the suspects.",
-                    f["note"], (240, 230, 205))
+    # Suspect cards
+    for i, suspect in enumerate(suspects):
+        name = suspect.get("name", "Unknown")
+        role = suspect.get("role", "")
+        card = _polaroid(name, role, portraits.get(name), photo)
+        angle = random.Random(i * 31 + 7).uniform(-4, 4)
+        _paste_rotated(canvas, card, card_pos[i], angle)
 
-    buf = io.BytesIO()
-    canvas.save(buf, format="JPEG", quality=88)
-    return buf.getvalue()
+    return _to_png(canvas)
 
 
-async def build_wall(case: dict) -> bytes:
-    suspects = case.get("suspects", [])
-    portraits = await asyncio.gather(*(get_portrait_bytes(case, s) for s in suspects))
-    return await asyncio.to_thread(_render_wall, case, list(portraits))
+# ---------------------------------------------------------------------------
+# Newspaper
+# ---------------------------------------------------------------------------
 
+def build_newspaper(masthead, headline, subheadline, body, dateline=""):
+    W, H = PAPER_SIZE
+    margin = 56
 
-def _sepia(img, size):
-    gray = ImageOps.grayscale(ImageOps.fit(img, size))
-    return ImageOps.colorize(gray, black=(40, 28, 18), white=(236, 224, 192))
+    # Aged paper: noise, slight blur, darkened edges
+    base = Image.new("RGB", PAPER_SIZE, (234, 222, 190))
+    noise = Image.effect_noise(PAPER_SIZE, 28).convert("RGB")
+    paper = Image.blend(base, noise, 0.10).filter(ImageFilter.GaussianBlur(0.5))
+    stain = Image.new("RGB", PAPER_SIZE, (128, 92, 48))
+    vignette = Image.new("L", PAPER_SIZE, 0)
+    ImageDraw.Draw(vignette).rectangle((50, 50, W - 50, H - 50), fill=255)
+    vignette = vignette.filter(ImageFilter.GaussianBlur(70))
+    paper = Image.composite(paper, Image.blend(paper, stain, 0.45), vignette)
 
+    img = paper.convert("RGBA")
+    d = ImageDraw.Draw(img)
 
-def _render_newspaper(headline: str, article: str, portrait_bytes, caption: str, footer: str, f: dict) -> bytes:
-    W, H = PAPER_W, PAPER_H
-    paper = Image.new("RGB", (W, H), (232, 220, 188))
-    d = ImageDraw.Draw(paper)
-    rnd = random.Random(9)
-    for _ in range(W * H // 50):
-        d.point((rnd.randrange(W), rnd.randrange(H)),
-                fill=rnd.choice([(218, 205, 170), (242, 233, 210)]))
+    d.rectangle((24, 24, W - 24, H - 24), outline=INK, width=2)
 
     # Masthead
-    center_text(d, W / 2, 26, "The Daily Call", f["mast"], INK)
-    d.line([(40, 128), (W - 40, 128)], fill=INK, width=3)
-    center_text(d, W / 2, 138, "SPECIAL INQUEST EDITION", f["sub"], INK)
-    d.line([(40, 170), (W - 40, 170)], fill=INK, width=1)
+    mast_font = _font("serif_bold", 66)
+    mast = _fit_text(d, (masthead or "The Gazette").upper(), mast_font, W - 2 * margin)
+    d.text((W // 2, 52), mast, font=mast_font, fill=INK, anchor="mt")
+    _, mh = _text_size(d, mast, mast_font)
+    y = 52 + mh + 14
+    d.line((margin, y, W - margin, y), fill=INK, width=4)
+    y += 8
+    d.line((margin, y, W - margin, y), fill=INK, width=1)
+    y += 10
+
+    # Dateline row
+    small_font = _font("serif", 18)
+    if dateline:
+        d.text((margin, y), dateline, font=small_font, fill=INK, anchor="la")
+    d.text((W - margin, y), "PRICE: 2 PENCE", font=small_font, fill=INK, anchor="ra")
+    y += _text_size(d, "Ag", small_font)[1] + 10
+    d.line((margin, y, W - margin, y), fill=INK, width=1)
+    y += 14
 
     # Headline
-    y = 186
-    for line in wrap(d, headline, f["head"], W - 120)[:3]:
-        center_text(d, W / 2, y, line, f["head"], INK)
-        y += 58
+    head_font = _font("serif_bold", 54)
+    head_lines = _wrap_pixels(d, (headline or "").upper(), head_font, W - 2 * margin)[:3]
+    head_step = _text_size(d, "Ag", head_font)[1] + 8
+    for line in head_lines:
+        d.text((W // 2, y), line, font=head_font, fill=INK, anchor="ma")
+        y += head_step
+    y += 6
+
+    # Subheadline
+    if subheadline:
+        sub_font = _font("serif", 26)
+        sub_step = _text_size(d, "Ag", sub_font)[1] + 6
+        for line in _wrap_pixels(d, subheadline, sub_font, W - 2 * margin)[:2]:
+            d.text((W // 2, y), line, font=sub_font, fill=INK, anchor="ma")
+            y += sub_step
+
     y += 10
-    d.line([(40, y), (W - 40, y)], fill=INK, width=1)
-    top = y + 16
+    d.line((margin, y, W - margin, y), fill=INK, width=2)
+    y += 16
 
-    # Portrait with caption
-    px, pw, ph = 50, 330, 360
-    portrait_img = open_image(portrait_bytes) if portrait_bytes else None
-    if portrait_img is None:
-        portrait_img = placeholder_portrait((pw, ph))
-    paper.paste(_sepia(portrait_img, (pw, ph)), (px, top))
-    d.rectangle([px - 3, top - 3, px + pw + 2, top + ph + 2], outline=INK, width=2)
-    cy = top + ph + 12
-    for line in wrap(d, caption, f["cap"], pw)[:3]:
-        d.text((px, cy), line, font=f["cap"], fill=INK)
-        cy += 24
+    # Two-column body
+    body_font = _font("serif", 21)
+    line_h = _text_size(d, "Ag", body_font)[1] + 7
+    col_gap = 30
+    col_w = (W - 2 * margin - col_gap) // 2
+    bottom = H - margin - 30
+    per_col = max(1, (bottom - y) // line_h)
+    capacity = per_col * 2
 
-    # Article column
-    ax, aw = 420, 430
-    ay = top
-    for line in wrap(d, article, f["body"], aw):
-        if ay > H - 110:
-            break
-        d.text((ax, ay), line, font=f["body"], fill=INK)
-        ay += 31
+    lines = []
+    for para in (body or "").split("\n"):
+        if para.strip():
+            lines.extend(_wrap_pixels(d, para.strip(), body_font, col_w))
+            lines.append("")
 
-    # Footer
-    d.line([(40, H - 70), (W - 40, H - 70)], fill=INK, width=2)
-    center_text(d, W / 2, H - 54, footer, f["foot"], INK)
+    if len(lines) > capacity:
+        lines = lines[:capacity]
+        for k in range(len(lines) - 1, -1, -1):
+            if lines[k]:
+                lines[k] = _truncate(d, lines[k], body_font, col_w)
+                break
 
-    buf = io.BytesIO()
-    paper.save(buf, format="JPEG", quality=90)
-    return buf.getvalue()
+    for col in range(2):
+        x = margin + col * (col_w + col_gap)
+        column_lines = lines[col * per_col:(col + 1) * per_col]
+        for i, line in enumerate(column_lines):
+            if line:
+                d.text((x, y + i * line_h), line, font=body_font, fill=INK, anchor="la")
 
+    mid = margin + col_w + col_gap // 2
+    d.line((mid, y, mid, bottom), fill=INK, width=1)
 
-async def build_newspaper(case: dict, outcome: str, article: str, accused: dict = None) -> bytes:
-    """outcome: 'solved' | 'wrong' | 'unsolved'. The article text should already be generated."""
-    title = case.get("title", "The Unsolved Case")
-    solution = case.get("solution", {})
-
-    if outcome == "solved":
-        subject = next((s for s in case.get("suspects", []) if s["id"] == solution.get("culprit_id")), None)
-        headline = (case.get("newspaper_headline") or "MURDERER BROUGHT TO JUSTICE").upper()
-        caption = f"{subject['name']}, the killer, now in custody." if subject else "The killer is in custody."
-        footer = "Case closed. Send /start for your next mystery!"
-        fallback = solution.get("summary", "")
-    elif outcome == "wrong":
-        subject = accused
-        name = accused.get("name", "a suspect") if accused else "a suspect"
-        headline = f"MYSTERY DEEPENS: {name.upper()} ARRESTED, KILLER STILL AT LARGE"
-        caption = f"{name}, taken into custody by Scotland Yard."
-        footer = "The true killer walks free. Send /start to try again!"
-        fallback = NEWS_FALLBACK["wrong"]
-    else:
-        subject = None
-        headline = f"{title.upper()} REMAINS UNSOLVED"
-        caption = "Identity of the killer unknown."
-        footer = "The file stays open. Send /start for a new mystery!"
-        fallback = NEWS_FALLBACK["unsolved"]
-
-    portrait = await get_portrait_bytes(case, subject) if subject else None
-    return await asyncio.to_thread(_render_newspaper, headline, article or fallback,
-                                   portrait, caption, footer, fonts())
+    return _to_png(img)
