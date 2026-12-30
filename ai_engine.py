@@ -7,10 +7,13 @@ import asyncio
 import urllib.parse
 import aiohttp
 
+import strings
+
 GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
 GROQ_MODEL = (os.getenv("GROQ_MODEL") or "openai/gpt-oss-20b").strip()
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
+
 RETRYABLE_STATUS = (429, 500, 502, 503, 504)
 
 # Model currently in use. Starts as GROQ_MODEL and moves to another model
@@ -35,6 +38,84 @@ MIN_SUSPECTS = 3
 MAX_SUSPECTS = 6
 CASE_ATTEMPTS = 2
 
+# ---------------------------------------------------------------------------
+# Languages
+# ---------------------------------------------------------------------------
+LANGUAGE_NAMES = {
+    "en": "English",
+    "hi": "Hindi",
+    "ru": "Russian",
+    "es": "Spanish",
+    "fr": "French",
+    "de": "German",
+    "pt": "Portuguese",
+}
+
+LANGUAGE_RULES = {
+    "en": "Write in clear, atmospheric English.",
+    "hi": (
+        "Write in natural, modern Hindi using Devanagari script (हिन्दी). "
+        "Do not transliterate English words into Latin letters. Use everyday Hindi wording. "
+        "Well-known loan words such as brand or device names may stay as they are commonly written in Hindi."
+    ),
+    "ru": (
+        "Write in natural, correct Russian using Cyrillic script, with proper grammar and case endings. "
+        "Avoid word-for-word translations from English."
+    ),
+}
+
+# English descriptions used in prompts, so the AI understands each setting.
+THEME_DESCRIPTIONS = {
+    "victorian": "Victorian London, 1888: fog, gaslight, class secrets and respectable crime",
+    "true_crime": "1930s gangland city: speakeasies, bootleggers, bribed police and newspaper rivalry",
+    "cyberpunk": "Cyberpunk future city: neon streets, megacorporations, implants and street hackers",
+    "fantasy": "Medieval dark castle: court intrigue, alchemy, forbidden magic and royal secrets",
+    "horror": "1920s coastal town with Lovecraftian cosmic horror, cults and forbidden records",
+    "scifi": "Deep space station: crew politics, sealed cargo decks and a ship's hidden history",
+}
+
+# Localised setting names. Provisional until a native speaker reviews them.
+THEME_NAMES = {
+    "hi": {
+        "victorian": "विक्टोरियन नॉयर: 1888 की लंदन धुंध",
+        "true_crime": "1930 के गैंग-युग का अपराध",
+        "cyberpunk": "नियॉन नगरी 2099 (साइबरपंक)",
+        "fantasy": "अंधेरा मध्ययुगीन दुर्ग",
+        "horror": "ब्रह्मांडीय भय (लवक्राफ़्ट शैली)",
+        "scifi": "गहरा अंतरिक्ष: एक रहस्य",
+    },
+    "ru": {
+        "victorian": "Викторианский нуар: Лондон, 1888",
+        "true_crime": "Гангстерский нуар: 1930-е",
+        "cyberpunk": "Киберпанк: неоновый мегаполис 2099",
+        "fantasy": "Тёмный средневековый замок",
+        "horror": "Лавкрафтовский космический ужас",
+        "scifi": "Тайна глубокого космоса",
+    },
+}
+
+
+def resolve_language(code: str) -> str:
+    """Only languages enabled in strings.py are generated. Anything else uses English."""
+    return code if strings.is_active(code) else strings.DEFAULT_LANGUAGE
+
+
+def language_name(code: str) -> str:
+    return LANGUAGE_NAMES.get(code, "English")
+
+
+def language_rule(code: str) -> str:
+    return LANGUAGE_RULES.get(code, LANGUAGE_RULES["en"])
+
+
+def theme_name(theme: str, code: str) -> str:
+    """Localised setting name for display or prompts. Falls back to the English description."""
+    return THEME_NAMES.get(code, {}).get(theme) or THEME_DESCRIPTIONS.get(theme, theme)
+
+
+# ---------------------------------------------------------------------------
+# Fixed English text (AI-facing fallbacks and image styles)
+# ---------------------------------------------------------------------------
 THEME_STYLES = {
     "victorian": "1890s Victorian London noir, dark gaslamp cobblestone street, gritty vintage illustration, dramatic lighting",
     "cyberpunk": "Cyberpunk 2099 neon dark rain-slicked city, holographic signs, highly detailed concept art",
@@ -57,6 +138,7 @@ GUILTY_FALLBACKS = [
     "*Taps the table nervously.* \"You are twisting my words. Ask me something sensible.\"",
     "*Glances toward the door.* \"I would rather not discuss that right now.\"",
 ]
+
 INNOCENT_FALLBACKS = [
     "*Rubs tired eyes.* \"I wish I could tell you more, but I did not notice anything about that.\"",
     "*Frowns thoughtfully.* \"That is a fair question. I honestly do not know the answer.\"",
@@ -70,7 +152,7 @@ OUTCOME_BRIEFS = {
     ),
     "wrong_arrest": (
         "An innocent suspect has been arrested. Report the wrongful arrest. The real culprit is still free "
-        "and the mystery is not solved. Do not reveal who the real culprit is."
+        "and the mystery is not solved. Do not name, describe or hint at the real culprit or their motive."
     ),
     "abandoned": (
         "The investigation was closed without an arrest. Report the case as unsolved and the file as closed. "
@@ -125,6 +207,9 @@ CASE_SCHEMA = """{
 }"""
 
 
+# ---------------------------------------------------------------------------
+# Image URLs (Pollinations)
+# ---------------------------------------------------------------------------
 def generate_image_url(prompt: str, theme: str = "victorian", mode: str = "scene") -> str:
     seed = random.randint(1000, 999999)
     if mode == "newspaper":
@@ -154,6 +239,9 @@ def generate_image_url(prompt: str, theme: str = "victorian", mode: str = "scene
     )
 
 
+# ---------------------------------------------------------------------------
+# Text helpers
+# ---------------------------------------------------------------------------
 def extract_json_safely(raw_text: str):
     if not raw_text:
         return None
@@ -188,6 +276,9 @@ def no_clue_reply(action: str, location_name: str = "") -> str:
     return NO_CLUE_LINES[idx]
 
 
+# ---------------------------------------------------------------------------
+# Groq client
+# ---------------------------------------------------------------------------
 def _is_chat_model(model_id: str) -> bool:
     lower = model_id.lower()
     return not any(k in lower for k in NON_CHAT_KEYWORDS)
@@ -336,6 +427,9 @@ async def run_diagnostics(neon_status: bool) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Case validation and fallback
+# ---------------------------------------------------------------------------
 def validate_case(data: dict) -> bool:
     """Check the AI case is playable and normalise it. Returns False if it is not usable."""
     try:
@@ -370,6 +464,7 @@ def validate_case(data: dict) -> bool:
             ):
                 if not s.get(field):
                     s[field] = default
+
         if len(guilty) != 1:
             return False
         guilty_suspect = guilty[0]
@@ -412,6 +507,7 @@ def validate_case(data: dict) -> bool:
         data["solution"]["culprit_id"] = guilty_suspect["id"]
         if not data["solution"].get("summary"):
             data["solution"]["summary"] = "The investigation concluded."
+
         for field in ("title", "incident_date", "incident_summary", "coroner_report", "newspaper_headline"):
             if not data.get(field):
                 data[field] = ""
@@ -423,6 +519,7 @@ def validate_case(data: dict) -> bool:
 
 
 def fallback_case() -> dict:
+    """Used only when the AI cannot produce a valid case. Currently English for every language."""
     return {
         "title": "The Mystery of the Blackwood Vault",
         "incident_date": "November 14, 1888 — 11:45 PM",
@@ -515,23 +612,35 @@ def fallback_case() -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Case generation
+# ---------------------------------------------------------------------------
 def _case_prompt(theme: str, language: str) -> str:
+    lang = resolve_language(language)
+    name = language_name(lang)
+    setting = THEME_DESCRIPTIONS.get(theme, THEME_DESCRIPTIONS["victorian"])
     return (
         "You are a master mystery novelist (in the style of Agatha Christie and Arthur Conan Doyle).\n"
         "Design an original, fair-play murder mystery solvable in about 30 minutes.\n"
-        f"Theme: {theme}\n"
-        f"Language for all player-facing text: {language}\n\n"
+        f"Setting: {setting}\n"
+        f"Language for all player-facing text: {name}. {language_rule(lang)}\n\n"
+        "LANGUAGE RULES:\n"
+        f"- Title, names, places, descriptions, findings, coroner report, headline and summaries are written in {name}.\n"
+        f"- Each clue 'target' is a short action a player would type, written in {name}, e.g. 'Inspect open safe'.\n"
+        "- Keys, ids, 'gender' (exactly 'male' or 'female') and 'is_guilty' (exactly true or false) stay in English as the schema shows.\n"
+        "- 'image_prompt' is ALWAYS in English, describing the visual scene for an image generator.\n\n"
         "RULES:\n"
         "1. Establish a precise timeline: time of death, and when each suspect was seen and where.\n"
         "2. The coroner report gives cause of death, physical trauma and toxicology.\n"
         "3. Exactly 4 locations, in this order: the crime scene, the forensic lab, the primary suspect's quarters, and an alibi location.\n"
-        "4. Each location has 1 or 2 clues. A clue 'target' is a short action the player types (e.g. 'Inspect open safe'). A clue 'finding' is one concrete fact.\n"
+        "4. Each location has 1 or 2 clues. A clue 'finding' is one concrete fact.\n"
         "5. Use between 3 and 6 suspects. Use more when the story needs them, but never fewer than 3. Give each suspect a distinct role and motive.\n"
         "6. Exactly one suspect is guilty (is_guilty true). The guilty suspect's public alibi (hidden_alibi) is contradicted by a clue. Innocent suspects have genuine alibis and may keep secret motives.\n"
-        "7. Every clue that points at a person sets suspect_id to that person's id. Clues about places or objects with no person set suspect_id to an empty string. Try to link at least one clue to every suspect.\n"
+        "7. Every clue that points at a person sets suspect_id to that person's id. Clues about places or objects with no person set suspect_id to an empty string. Link at least one clue to every suspect.\n"
         "8. The guilty suspect's contradiction must be backed by a clue finding that states the same facts. Clues must never contradict each other.\n"
         "9. The solution summary must follow from the clues.\n"
-        "10. newspaper_headline is a short all-caps headline naming the guilty suspect.\n\n"
+        "10. newspaper_headline is a short all-caps headline naming the guilty suspect (in the target language).\n"
+        "11. Give every suspect a different style of alibi and personality. Do not use generic alibis such as 'was at home' for more than one suspect.\n\n"
         "Output ONLY raw JSON matching this schema. The schema shows 3 suspects as an example; output as many suspects as the story needs (3 to 6). No markdown, no comments:\n"
         + CASE_SCHEMA
     )
@@ -551,13 +660,49 @@ async def generate_fictional_case(theme: str, language: str = "en") -> dict:
     return fallback
 
 
+# ---------------------------------------------------------------------------
+# Physical investigation: match a typed action to a real clue
+# ---------------------------------------------------------------------------
+async def match_action_to_clue(action: str, clues: list):
+    """Ask the AI which room clue the action refers to. Returns the clue index, or None if
+    nothing matches or the AI call failed. The caller should fall back to keyword matching on None."""
+    if not action or not clues:
+        return None
+    options = "\n".join(f"{i}. {c.get('target', '')}" for i, c in enumerate(clues))
+    prompt = (
+        "A detective in a murder mystery typed this action in a room:\n"
+        f"\"{action}\"\n\n"
+        "The room has these investigable objects, numbered:\n"
+        f"{options}\n\n"
+        "Which numbered object is the detective's action about? The action may be in any language, "
+        "use different words, plurals or partial names (for example 'blood' can mean 'bloodstains').\n"
+        "Reply with ONLY the number of the matching object. If the action is not clearly about any "
+        "listed object, reply NONE."
+    )
+    raw = await call_groq(prompt, temperature=0, max_tokens=30)
+    if not raw:
+        return None
+    text = raw.strip().upper()
+    if "NONE" in text:
+        return None
+    match = re.search(r"\d+", text)
+    if not match:
+        return None
+    idx = int(match.group())
+    return idx if 0 <= idx < len(clues) else None
+
+
+# ---------------------------------------------------------------------------
+# Interrogation, hints and newspapers
+# ---------------------------------------------------------------------------
 async def interrogate_suspect_ai(case, suspect, question, language, history, known_evidence) -> str:
     history = history or []
     known_evidence = known_evidence or []
+    lang = resolve_language(language)
     name = suspect.get("name", "The suspect")
     guilty_text = "yes" if suspect.get("is_guilty") else "no"
     history_text = "\n".join(
-        f"Detective: {h.get('q', '')}\n{name}: {h.get('a', '')}" for h in history[-6:]
+        f"Detective: {h.get('q', '')}\n{name}: {h.get('a', '')}" for h in history[-8:]
     ) or "(This is the first question.)"
     evidence_text = "\n".join(f"- {e}" for e in known_evidence[:12]) or "- (none yet)"
     prompt = f"""You are roleplaying as {name} ({suspect.get('gender')}, {suspect.get('role')}) in a murder mystery.
@@ -578,13 +723,14 @@ EVIDENCE THE DETECTIVE HAS FOUND SO FAR:
 CONVERSATION SO FAR:
 {history_text}
 
-Language: {language}
+LANGUAGE: Reply only in {language_name(lang)}. {language_rule(lang)}
+
 DETECTIVE'S NEW QUESTION: "{question}"
 
 RULES:
 - Answer the detective's new question directly in your first sentence. Do not dodge it with an unrelated speech.
 - Stay consistent with everything already said in the conversation and with the case facts. Never contradict yourself.
-- Do NOT repeat your public alibi word for word if you already gave it. Vary your answer, add a small detail that fits, or show irritation.
+- Do NOT repeat your earlier sentences or your public alibi word for word. If the detective asks again about something you already answered, give the same facts in new words, or show irritation.
 - If the detective mentions evidence that is not in the evidence list above, you have not seen it confirmed: you may deny it, doubt it, or ask for proof. Do not confirm it.
 - If guilty: lie, deflect, or get defensive. Only crack or admit something when the detective confronts you with the evidence that matches your secret weak point AND that evidence is in the evidence list.
 - If innocent: be honest and cooperative. You may hide an embarrassing private secret (your secret motive), but never confess to murder or any crime that is not true.
@@ -600,12 +746,15 @@ RULES:
 async def get_ai_hint(case, language: str, hidden_leads: list) -> str:
     if not hidden_leads:
         return FALLBACK_HINT
+    lang = resolve_language(language)
     leads = "\n".join(f"- {x}" for x in hidden_leads[:6])
     prompt = f"""You are the detective's intuition in a murder mystery.
 Case: {case.get('title')}
 Unexplored leads:
 {leads}
-Language: {language}
+
+LANGUAGE: Reply only in {language_name(lang)}. {language_rule(lang)}
+
 Write ONE short sentence (max 25 words) nudging the detective toward one of these unexplored leads.
 Do not name the culprit and do not reveal the solution."""
     resp = clean_reply(await call_groq(prompt, temperature=0.6, max_tokens=80))
@@ -621,6 +770,7 @@ def _outcome_key(outcome) -> str:
 
 async def generate_newspaper_article(case, outcome, accused_name: str, language: str) -> str:
     key = _outcome_key(outcome)
+    lang = resolve_language(language)
     title = case.get("title", "The Unsolved Case")
     accused = accused_name or "the suspect"
     voice = NEWS_VOICE.get(case.get("theme", ""), "formal and vivid")
@@ -635,7 +785,7 @@ Accused or named person: {accused}
 Facts available to the press:
 {facts}
 Outcome: {OUTCOME_BRIEFS[key]}
-Language: {language}
+LANGUAGE: Reply only in {language_name(lang)}. {language_rule(lang)}
 Write only the article body. No markdown, no headline, no bullet points."""
     resp = clean_reply(await call_groq(prompt, temperature=0.7, max_tokens=150))
     if resp:
