@@ -1,10 +1,3 @@
-Don't code yet 
-
-
-
-graphics.py 
-
-
 """
 graphics.py - Pillow rendering for MurderDesk.
 Public API (matches bot.py):
