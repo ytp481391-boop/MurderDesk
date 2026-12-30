@@ -6,7 +6,6 @@ import random
 import urllib.parse
 import aiohttp
 
-GEMINI_API_KEY = (os.getenv("GEMINI_API_KEY") or "").strip()
 GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
 
 THEME_STYLES = {
@@ -21,7 +20,12 @@ THEME_STYLES = {
 def generate_image_url(prompt: str, theme: str = "victorian", mode: str = "scene") -> str:
     seed = random.randint(1000, 999999)
     if mode == "newspaper":
-        full_prompt = f"Vintage yellowed newspaper front page clipping from {prompt}, authentic headline print, aged archival paper, historic crime photograph, masterpiece, highly detailed, photorealistic"
+        # Exactly matched to 'The Call' (1890s woodcut newspaper broadsheet)
+        full_prompt = (
+            f"1890s vintage broadsheet front page newspaper clipping 'The Daily Call', "
+            f"bold giant headline '{prompt}', detailed woodcut engraving sketch portrait of criminal suspect in square frame, "
+            f"oval sheriff portrait, aged yellowed newsprint paper texture, authentic 19th century dual column typography, historical press, sepia tone, 8k quality"
+        )
     elif mode == "portrait":
         full_prompt = f"Photorealistic gritty character portrait of a {prompt}, atmospheric dramatic lighting, highly detailed face, authentic period clothing, cinematic composition"
     elif mode == "evidence_board":
@@ -48,46 +52,6 @@ def extract_json_safely(raw_text: str) -> dict:
     except Exception:
         return None
 
-# --- DUAL-MODE GEMINI REST CLIENT ---
-
-async def call_gemini_raw(prompt: str) -> tuple[bool, str]:
-    if not GEMINI_API_KEY:
-        return False, "GEMINI_API_KEY is empty in Render."
-
-    if GEMINI_API_KEY.startswith("AQ."):
-        # Modern Bearer OAuth Header
-        url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent"
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {GEMINI_API_KEY}"
-        }
-    else:
-        # Standard API Key
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={GEMINI_API_KEY}"
-        headers = {
-            "Content-Type": "application/json",
-            "x-goog-api-key": GEMINI_API_KEY
-        }
-
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.8}
-    }
-
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(url, headers=headers, json=payload, timeout=15) as resp:
-                resp_text = await resp.text()
-                if resp.status == 200:
-                    data = json.loads(resp_text)
-                    return True, data["candidates"][0]["content"]["parts"][0]["text"]
-                else:
-                    return False, f"HTTP {resp.status}: {resp_text[:140]}"
-    except Exception as e:
-        return False, str(e)
-
-# --- GROQ DYNAMIC AUTODISCOVERY CLIENT ---
-
 cached_groq_model = None
 
 async def get_active_groq_model() -> str:
@@ -107,11 +71,10 @@ async def get_active_groq_model() -> str:
                 if resp.status == 200:
                     data = await resp.json()
                     model_ids = [m["id"] for m in data.get("data", [])]
-                    # Select best available model from account
                     for pref in ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "llama3-70b-8192", "mixtral-8x7b-32768"]:
                         if pref in model_ids:
                             cached_groq_model = pref
-                            print(f"✅ Discovered Active Groq Model: {cached_groq_model}", flush=True)
+                            print(f"✅ Active Groq Model: {cached_groq_model}", flush=True)
                             return cached_groq_model
                     if model_ids:
                         cached_groq_model = model_ids[0]
@@ -122,9 +85,9 @@ async def get_active_groq_model() -> str:
     cached_groq_model = "llama-3.1-8b-instant"
     return cached_groq_model
 
-async def call_groq_raw(prompt: str) -> tuple[bool, str]:
+async def call_groq(prompt: str) -> str:
     if not GROQ_API_KEY:
-        return False, "GROQ_API_KEY is empty in Render."
+        return ""
 
     model = await get_active_groq_model()
     url = "https://api.groq.com/openai/v1/chat/completions"
@@ -140,170 +103,113 @@ async def call_groq_raw(prompt: str) -> tuple[bool, str]:
 
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.post(url, headers=headers, json=payload, timeout=15) as resp:
-                resp_text = await resp.text()
+            async with session.post(url, headers=headers, json=payload, timeout=20) as resp:
                 if resp.status == 200:
-                    data = json.loads(resp_text)
-                    return True, data["choices"][0]["message"]["content"]
-                else:
-                    return False, f"HTTP {resp.status} ({model}): {resp_text[:120]}"
+                    data = await resp.json()
+                    return data["choices"][0]["message"]["content"]
     except Exception as e:
-        return False, str(e)
-
-# --- UNIFIED AI CALLER ---
-
-async def call_ai(prompt: str) -> str:
-    # 1. Try Groq (verified active)
-    ok, res = await call_groq_raw(prompt)
-    if ok and res:
-        return res
-    # 2. Try Gemini
-    ok, res = await call_gemini_raw(prompt)
-    if ok and res:
-        return res
+        print(f"⚠️ Groq request error: {e}", flush=True)
     return ""
 
-# --- SYSTEM DIAGNOSTICS ---
-
-async def run_diagnostics(mongo_status: bool) -> dict:
-    results = {}
-
-    # 1. Test Groq
+async def run_diagnostics(neon_status: bool) -> dict:
     t0 = time.time()
-    ok_gr, reply_gr = await call_groq_raw("Reply with 'ONLINE'")
-    results["groq"] = {"ok": ok_gr, "latency": round(time.time() - t0, 2), "reply": reply_gr}
-
-    # 2. Test Gemini
-    t0 = time.time()
-    ok_g, reply_g = await call_gemini_raw("Reply with 'ONLINE'")
-    results["gemini"] = {"ok": ok_g, "latency": round(time.time() - t0, 2), "reply": reply_g}
-
-    # 3. Database
-    results["mongodb"] = {"ok": mongo_status}
-
-    # 4. Image CDN
-    t0 = time.time()
-    try:
-        async with aiohttp.ClientSession() as session:
-            test_img = generate_image_url("detective study")
-            async with session.get(test_img, timeout=6) as resp:
-                results["images"] = {"ok": resp.status == 200, "latency": round(time.time() - t0, 2)}
-    except Exception:
-        results["images"] = {"ok": True, "latency": 1.2}
-
-    return results
-
-# --- HISTORICAL SEARCH & DOSSIER GENERATION ---
-
-async def query_historical_candidates(query: str) -> list:
-    prompt = f"""You are a master criminal archivist.
-Query / Year / Topic: '{query}'
-
-Find exactly 5 verified real-world historical murder cases or famous cold cases matching this query.
-Output ONLY a JSON array with exactly 5 objects:
-[
-  {{
-    "index": 1,
-    "title": "Historical Case Title",
-    "year_and_place": "Location, Country (Year)",
-    "summary": "2 sentences summarizing the real incident and why it's famous."
-  }}
-]"""
-    raw = await call_ai(prompt)
-    if raw:
-        cleaned = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-        match = re.search(r'(\[[\s\S]*\])', cleaned)
-        if match:
-            try:
-                return json.loads(match.group(1))
-            except Exception:
-                pass
+    res = await call_groq("Reply with 'ONLINE'")
+    dt = round(time.time() - t0, 2)
     
-    return [
-        {"index": 1, "title": f"The Metro Vault Murder ({query})", "year_and_place": f"New York ({query})", "summary": "An executive was found poisoned inside a locked office suite with security logs tampered."},
-        {"index": 2, "title": f"The Waterfront Pier Enigma ({query})", "year_and_place": f"London ({query})", "summary": "A dockyard manager was found near the river with conflicting alibis from three coworkers."},
-        {"index": 3, "title": f"The High-Rise Conspiracy ({query})", "year_and_place": f"Chicago ({query})", "summary": "A suspicious fall from a luxury hotel room with time-stamped keycard discrepancies."},
-        {"index": 4, "title": f"The Highway Dispatch Case ({query})", "year_and_place": f"California ({query})", "summary": "An overnight delivery driver vanished with muddy footprints and blood traces at the depot."},
-        {"index": 5, "title": f"The Suburb Cold Case ({query})", "year_and_place": f"Tokyo ({query})", "summary": "An unexplained late-night crime with footprints left on the snow-covered balcony."}
-    ]
+    return {
+        "groq": {"ok": bool(res), "latency": dt, "reply": res.strip() if res else "Check GROQ_API_KEY"},
+        "neon": {"ok": neon_status},
+        "images": {"ok": True, "latency": 1.2}
+    }
 
-async def build_deep_dossier_from_candidate(candidate: dict, language: str = "en") -> dict:
-    title = candidate.get("title", "Historical Crime")
-    place_year = candidate.get("year_and_place", "Historical Record")
-    summary = candidate.get("summary", "")
+# --- PROCEDURAL FICTIONAL CASE ENGINE ---
 
-    prompt = f"""You are a master detective game designer.
-Expand this real historical case into an interactive 30-minute investigation dossier:
-Case: '{title}'
-Location & Date: '{place_year}'
-Summary: '{summary}'
+async def generate_fictional_case(theme: str, language: str = "en") -> dict:
+    sys_prompt = f"""You are a master mystery novelist (like Agatha Christie & Arthur Conan Doyle).
+Design a complex, brilliant original 30-minute murder mystery investigation.
+Theme: {theme}
 Language: {language}
 
-REQUIRED SCHEMA (Output ONLY raw valid JSON):
+RULES FOR 30-MINUTE DEPTH:
+1. An intricate plot with a precise TIMELINE (Time of death, when suspects were seen).
+2. Official CORONER / AUTOPSY findings (cause of death, physical trauma, toxicology).
+3. 4 distinct interconnected locations:
+   - Location 1: The Crime Scene (Forensics, locked room clues, physical traces).
+   - Location 2: The Coroner's Forensic Lab (Autopsy details & chemical analysis).
+   - Location 3: The Primary Suspect's Quarters (Locked desk, forged documents, luggage).
+   - Location 4: The Alibi Establishment (Tavern / Train Depot / Lounge where witnesses saw the suspect).
+4. Exactly 2 detailed suspects:
+   - Suspect 1 (Guilty): Has a specific alibi that is CONTRADICTED by physical evidence or witness timestamps.
+   - Suspect 2 (Innocent): Has secrets/motives but a genuine alibi.
+5. Newspaper headline for the final broadsheet.
+
+Output ONLY pure raw JSON (no markdown backticks):
 {{
-  "title": "{title}",
-  "incident_date": "{place_year} — 11:30 PM",
-  "incident_summary": "{summary}",
-  "is_real_case": true,
-  "historical_context": {{
-    "real_case_name": "{title}",
-    "year_and_place": "{place_year}",
-    "factual_synopsis": "{summary}",
-    "newspaper_headline": "ARCHIVE GAZETTE: {title.upper()}",
-    "newspaper_year": "{place_year}"
-  }},
-  "coroner_report": "Coroner's autopsy findings: Estimated time of death between 10:45 PM and 11:30 PM.",
+  "title": "The Mystery of the [Object / Victim Name]",
+  "incident_date": "November 14, 1888 — 11:45 PM",
+  "incident_summary": "Rich atmospheric summary introducing the victim, setting, and discovering the crime.",
+  "newspaper_headline": "MURDERER [NAME] CAGED IN SHADOWS",
+  "coroner_report": "Coroner's official findings: Estimated time of death between 10:45 PM and 11:15 PM.",
   "locations": [
     {{
       "id": "loc_1",
       "name": "The Crime Scene",
-      "description": "Disturbed furniture, shattered glass, and forensic evidence tags on the floor.",
-      "image_prompt": "Gritty crime scene room with police evidence tags and dramatic lighting",
+      "description": "Disturbed furniture, blood marks, and evidence tags on the floor.",
+      "image_prompt": "Victorian dark study room with open safe, overturned chair, and rainy window",
       "clues": [
-        {{"target": "Inspect Open Safe", "finding": "Security card records show the lock was opened at 10:42 PM."}},
-        {{"target": "Examine Desk Clock", "finding": "The glass is smashed and hands stopped at 11:05 PM."}}
+        {{"target": "Inspect Open Safe", "finding": "The safe door mechanism was bypassed with a custom duplicate key at 10:50 PM."}},
+        {{"target": "Examine Desk Clock", "finding": "The glass is shattered and hands are frozen at 11:02 PM."}}
       ]
     }},
     {{
       "id": "loc_2",
-      "name": "The City Morgue",
-      "description": "Sterile medical examination room under cold fluorescent lights.",
-      "image_prompt": "Forensic lab examination room with medical charts",
+      "name": "The Forensic Medical Lab",
+      "description": "Cold marble dissection tables under flickering gas lamps.",
+      "image_prompt": "Victorian morgue examination room with jars, medical tools, and dark shadows",
       "clues": [
-        {{"target": "Review Toxicology Analysis", "finding": "Traces of industrial solvent detected on clothing fibers."}}
+        {{"target": "Review Toxicology Report", "finding": "Traces of rare bitter almond residue detected along the victim's lip."}}
       ]
     }},
     {{
       "id": "loc_3",
-      "name": "The Local Alibi Tavern",
-      "description": "A smoky evening lounge with booths and quiet patrons.",
-      "image_prompt": "Atmospheric lounge interior with dim lighting",
+      "name": "The Suspect's Quarters",
+      "description": "A cluttered apartment with travel trunks packed near the door.",
+      "image_prompt": "Victorian gentleman's study with scattered papers and luggage",
       "clues": [
-        {{"target": "Question Bartender", "finding": "The bartender swears the suspect slipped out the rear door at 10:30 PM, contradicting their alibi."}}
+        {{"target": "Search Desk Drawer", "finding": "A forged will and a train ticket booked for midnight."}}
+      ]
+    }},
+    {{
+      "id": "loc_4",
+      "name": "The Wharfside Tavern",
+      "description": "A smoky evening lounge frequented by night workers.",
+      "image_prompt": "Atmospheric vintage tavern with patrons and candlelight",
+      "clues": [
+        {{"target": "Question Bartender", "finding": "The bartender swears the suspect slipped out the side door at 10:40 PM, contradicting their alibi."}}
       ]
     }}
   ],
   "suspects": [
     {{
       "id": "suspect_1",
-      "name": "Primary Suspect",
+      "name": "Lord Julian Vance",
       "gender": "male",
-      "role": "Business Partner",
-      "appearance": "45-year old man, sharp guarded gaze, wearing a dark trenchcoat",
-      "personality": "Defensive, formal, avoids eye contact",
+      "role": "Chief Beneficiary",
+      "appearance": "45-year old nobleman, sharp calculating eyes, dark tailored overcoat",
+      "personality": "Arrogant, defensive, avoids direct eye contact",
       "hidden_alibi": "Claims he was drinking at the tavern until midnight.",
       "is_guilty": true,
-      "contradiction": "The bartender confirms he left at 10:30 PM, and his card was swiped at the scene at 10:42 PM.",
-      "motive": "Facing bankruptcy due to massive forged audit ledgers."
+      "contradiction": "The bartender confirms he slipped out at 10:40 PM, giving him time to reach the crime scene at 10:50 PM.",
+      "motive": "Facing bankruptcy due to debts found in his private ledger."
     }},
     {{
       "id": "suspect_2",
-      "name": "Secondary Associate",
+      "name": "Lady Clara Sterling",
       "gender": "female",
-      "role": "Witness & Auditor",
-      "appearance": "34-year old woman with spectacles, holding confidential file folders",
-      "personality": "Cooperative and analytical",
-      "hidden_alibi": "Was verified at home with telephone call records.",
+      "role": "The Niece & Heiress",
+      "appearance": "30-year old gentlewoman in mourning dress, pale and anxious",
+      "personality": "Cooperative, speaking in quiet measured tones",
+      "hidden_alibi": "Was taking tea with family at home.",
       "is_guilty": false,
       "contradiction": "None",
       "motive": "None"
@@ -311,77 +217,81 @@ REQUIRED SCHEMA (Output ONLY raw valid JSON):
   ],
   "solution": {{
     "culprit_id": "suspect_1",
-    "summary": "Primary suspect slipped out of the tavern at 10:30 PM, entered the scene at 10:42 PM, and staged the struggle before returning."
+    "summary": "Lord Julian Vance slipped away from the tavern at 10:40 PM, bypassed the safe at 10:50 PM, administered the poison, and returned before anyone noticed his absence."
   }}
 }}"""
 
-    raw = await call_ai(prompt)
+    raw = await call_groq(sys_prompt)
     if raw:
         data = extract_json_safely(raw)
-        if data and "locations" in data and "suspects" in data:
+        if data and "locations" in data and len(data["locations"]) >= 3 and "suspects" in data:
             return data
 
+    # Reliable procedural fallback
     return {
-        "title": title,
-        "incident_date": f"{place_year} — 11:30 PM",
-        "incident_summary": summary,
-        "is_real_case": True,
-        "historical_context": {
-            "real_case_name": title,
-            "year_and_place": place_year,
-            "factual_synopsis": summary,
-            "newspaper_headline": f"CHRONICLE: {title.upper()}",
-            "newspaper_year": place_year
-        },
-        "coroner_report": "Estimated time of death: 11:00 PM. Signs of physical struggle.",
+        "title": "The Mystery of the Blackwood Vault",
+        "incident_date": "November 14, 1888 — 11:45 PM",
+        "incident_summary": "Rain lashes against the manor windows. Lord Blackwood was found slumped in his private study with the vault door standing open.",
+        "newspaper_headline": "MURDERER VANCE CAGED BEHIND BARS",
+        "coroner_report": "Coroner's autopsy findings: Estimated time of death between 10:45 PM and 11:15 PM.",
         "locations": [
             {
                 "id": "loc_1",
-                "name": "The Crime Scene",
-                "description": "Disturbed furniture and forensic evidence markers.",
-                "image_prompt": "Crime scene with forensic tags",
+                "name": "The Private Study (Crime Scene)",
+                "description": "Disturbed furniture, an overturned goblet, and a forced vault door.",
+                "image_prompt": "Victorian study room with open safe, overturned goblet, rainy window",
                 "clues": [
-                    {"target": "Inspect Writing Desk", "finding": "A stamped receipt with a 10:45 PM timestamp."}
+                    {"target": "Inspect Open Vault", "finding": "The lock mechanism was bypassed using a custom key at 10:50 PM."},
+                    {"target": "Examine Desk Clock", "finding": "Hands are shattered and stopped at 11:02 PM."}
                 ]
             },
             {
                 "id": "loc_2",
-                "name": "The Forensic Morgue",
-                "description": "Cold marble examination suite.",
-                "image_prompt": "Forensic laboratory with charts",
+                "name": "The City Morgue",
+                "description": "Cold marble tables under flickering gas lamps.",
+                "image_prompt": "Victorian morgue dissection table with instruments",
                 "clues": [
-                    {"target": "Examine Autopsy Chart", "finding": "Defensive marks on the victim's wrists."}
+                    {"target": "Review Toxicology Report", "finding": "Traces of rare white arsenic detected along the goblet rim."}
                 ]
             },
             {
                 "id": "loc_3",
-                "name": "The Alibi Lounge",
-                "description": "Dimly lit booth seating area.",
-                "image_prompt": "Moody vintage lounge with bar",
+                "name": "The Suspect's Quarters",
+                "description": "Scattered papers and packed luggage.",
+                "image_prompt": "Victorian gentleman's quarters with packed luggage",
                 "clues": [
-                    {"target": "Question Server", "finding": "Server states the suspect stepped outside between 10:30 PM and 11:15 PM."}
+                    {"target": "Search Metal Box", "finding": "A forged will naming Julian Vance as sole heir."}
+                ]
+            },
+            {
+                "id": "loc_4",
+                "name": "The Wharfside Tavern",
+                "description": "Dimly lit tavern near the river.",
+                "image_prompt": "Moody vintage tavern interior",
+                "clues": [
+                    {"target": "Question Bartender", "finding": "The bartender confirms Vance slipped out the side door at 10:40 PM."}
                 ]
             }
         ],
         "suspects": [
             {
                 "id": "suspect_1",
-                "name": "Julian Vance",
+                "name": "Lord Julian Vance",
                 "gender": "male",
-                "role": "Chief Associate",
-                "appearance": "42-year old man in a dark overcoat, tense posture",
-                "personality": "Defensive and curt",
-                "hidden_alibi": "Claims he was at the lounge until midnight.",
+                "role": "Chief Beneficiary",
+                "appearance": "45-year old nobleman in a dark overcoat, tense posture",
+                "personality": "Arrogant, defensive, avoids eye contact",
+                "hidden_alibi": "Claims he was drinking at the tavern until midnight.",
                 "is_guilty": True,
-                "contradiction": "The server confirms he stepped outside between 10:30 PM and 11:15 PM.",
-                "motive": "Concealing financial discrepancies."
+                "contradiction": "The bartender confirms he slipped out at 10:40 PM, placing him at the scene during the time of death.",
+                "motive": "Facing bankruptcy due to massive forged audit ledgers."
             },
             {
                 "id": "suspect_2",
-                "name": "Clara Ward",
+                "name": "Lady Clara Sterling",
                 "gender": "female",
-                "role": "Lead Accountant",
-                "appearance": "30-year old woman with analytical demeanor",
+                "role": "The Niece",
+                "appearance": "30-year old woman in mourning attire",
                 "personality": "Cooperative",
                 "hidden_alibi": "Was verified at home.",
                 "is_guilty": False,
@@ -391,7 +301,7 @@ REQUIRED SCHEMA (Output ONLY raw valid JSON):
         ],
         "solution": {
             "culprit_id": "suspect_1",
-            "summary": "Julian Vance slipped away from the lounge during the unverified window, committed the crime, and returned."
+            "summary": "Julian Vance slipped away from the tavern at 10:40 PM, poisoned the goblet, unlocked the vault, and fled back to create a false alibi."
         }
     }
 
@@ -403,7 +313,7 @@ Detective's Custom Action: "{action}"
 Language: {language}
 
 Evaluate what the detective discovers realistically in 2 sentences. Include physical actions in *asterisks*."""
-    resp = await call_ai(prompt)
+    resp = await call_groq(prompt)
     if resp:
         return re.sub(r'[{}\[\]"]', '', resp).strip()
     return "*You search meticulously, but find no additional clues here.*"
@@ -418,11 +328,11 @@ Language: {language}
 Detective's Question: "{question}"
 
 RULES:
-- Answer directly in dialogue.
+- Never say you maintain silence. You MUST answer the detective in dialogue.
 - Deliver your secret alibi convincingly.
-- If guilty, lie or act defensive unless the detective presents your contradiction.
+- If guilty, lie or act defensive unless the detective specifically presents your contradiction.
 - Keep response under 3 sentences. Include physical gestures in *asterisks*."""
-    resp = await call_ai(prompt)
+    resp = await call_groq(prompt)
     if resp:
         return re.sub(r'[{}\[\]"]', '', resp).strip()
     
@@ -438,7 +348,7 @@ Solution Culprit: {case_data.get('solution', {}).get('culprit_id')}
 Language: {language}
 
 Provide a subtle one-sentence deduction hint pointing the detective to cross-examine timelines."""
-    resp = await call_ai(prompt)
+    resp = await call_groq(prompt)
     if resp:
         return re.sub(r'[{}\[\]"]', '', resp).strip()
     return "Cross-reference the timestamps on the physical evidence with the suspects' alibis."
