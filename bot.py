@@ -3,7 +3,6 @@ import re
 import uuid
 import asyncio
 
-import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
@@ -12,6 +11,7 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, BufferedIn
 
 import database as db
 import ai_engine as ai
+import graphics as gfx
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN:
@@ -135,51 +135,55 @@ async def no_case(chat_id: int):
     await send_text(chat_id, "No active investigation found. Send /start to begin a new case!")
 
 
-async def fetch_image_bytes(url: str):
-    timeout = aiohttp.ClientTimeout(total=60)
-    for attempt in (1, 2):
-        try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(url) as resp:
-                    if resp.status == 200:
-                        data = await resp.read()
-                        if len(data) > 1000:
-                            return data
-                    print(f"⚠️ Image HTTP {resp.status} (attempt {attempt})", flush=True)
-        except Exception as e:
-            print(f"⚠️ Image fetch error (attempt {attempt}): {e}", flush=True)
-        await asyncio.sleep(1)
-    return None
+async def send_image(chat_id: int, img: bytes, caption: str, markup=None):
+    """Send image bytes with caption. Falls back to picture + text if the caption is too long or fails."""
+    if len(caption) <= 1000:
+        for mode in ("Markdown", None):
+            try:
+                await bot.send_photo(chat_id, photo=BufferedInputFile(img, filename="scene.jpg"),
+                                     caption=caption, reply_markup=markup, parse_mode=mode)
+                return
+            except TelegramBadRequest as e:
+                print(f"⚠️ send_photo failed (parse_mode={mode}): {e}", flush=True)
+    try:
+        await bot.send_photo(chat_id, photo=BufferedInputFile(img, filename="scene.jpg"))
+    except TelegramBadRequest as e:
+        print(f"⚠️ send_photo fallback failed: {e}", flush=True)
+    await send_text(chat_id, caption, markup)
 
 
 async def send_photo_or_text(chat_id: int, image_url: str, caption: str, markup=None):
-    img = await fetch_image_bytes(image_url)
+    img = await gfx.fetch_image_bytes(image_url)
     if img is None:
         await send_text(chat_id, caption, markup)
         return
+    await send_image(chat_id, img, caption, markup)
 
-    def photo():
-        return BufferedInputFile(img, filename="scene.jpg")
 
-    if len(caption) <= 1000:
-        try:
-            await bot.send_photo(chat_id, photo=photo(), caption=caption,
-                                 reply_markup=markup, parse_mode="Markdown")
-            return
-        except TelegramBadRequest as e:
-            print(f"⚠️ send_photo with markdown failed: {e}", flush=True)
-            try:
-                await bot.send_photo(chat_id, photo=photo(), caption=caption, reply_markup=markup)
-                return
-            except TelegramBadRequest as e2:
-                print(f"⚠️ send_photo plain failed: {e2}", flush=True)
-
-    # Caption too long or send failed: picture first, then text with the buttons
+async def send_newspaper(chat_id: int, case: dict, outcome: str, lang: str, accused: dict = None):
+    accused_name = accused.get("name", "") if accused else ""
+    article = await ai.generate_newspaper_article(case, outcome, accused_name, lang)
     try:
-        await bot.send_photo(chat_id, photo=photo())
-    except TelegramBadRequest as e:
-        print(f"⚠️ send_photo failed: {e}", flush=True)
-    await send_text(chat_id, caption, markup)
+        img = await gfx.build_newspaper(case, outcome, article, accused)
+    except Exception as e:
+        print(f"⚠️ Newspaper render failed: {e}", flush=True)
+        img = None
+    if img:
+        await send_image(chat_id, img, "🗞️ *The Daily Call* — special edition")
+    else:
+        await send_text(chat_id, f"🗞️ *THE DAILY CALL*\n\n{article or 'The case remains a mystery.'}")
+
+
+async def abandon_active_case(tg_user: types.User, chat_id: int):
+    user, case = await load_context(tg_user)
+    await db.update_user_record(tg_user.id, set_fields={"current_case_id": None})
+    clear_user_state(tg_user.id)
+    if not case:
+        await send_text(chat_id, "No active case to close. Send /start to begin one!")
+        return
+    await send_newspaper(chat_id, case, "unsolved", user.get("language", "en"))
+    await send_text(chat_id, "📂 *Case closed.* The file stays open in the archives. "
+                             "Send /start to begin a new investigation!")
 
 
 # ---------- scene rendering ----------
@@ -260,17 +264,15 @@ async def cmd_profile(message: types.Message):
 
 @dp.message(Command("abandon"))
 async def cmd_abandon(message: types.Message):
-    await db.update_user_record(message.from_user.id, set_fields={"current_case_id": None})
-    clear_user_state(message.from_user.id)
-    await send_text(message.chat.id, "📂 *Case closed and archived.* Send /start to begin a new investigation!")
+    await abandon_active_case(message.from_user, message.chat.id)
 
 
 @dp.callback_query(F.data == "action_abandon_confirm")
 async def callback_abandon(call: types.CallbackQuery):
     await call.answer()
-    await db.update_user_record(call.from_user.id, set_fields={"current_case_id": None})
-    clear_user_state(call.from_user.id)
-    await edit_or_send(call, "📂 *Active case closed.* Select language below to start fresh:", language_kb())
+    await abandon_active_case(call.from_user, call.message.chat.id)
+    await send_text(call.message.chat.id,
+                    "🌐 *Select Language / भाषा चुनें / Выберите язык:*", language_kb())
 
 
 @dp.callback_query(F.data == "action_resume")
@@ -397,19 +399,17 @@ async def start_interrogation_dialogue(call: types.CallbackQuery):
         return
 
     active_interrogations[call.from_user.id] = suspect_id
-    appearance = suspect.get("appearance") or f"{suspect.get('gender', 'male')} witness in period attire"
-    portrait_url = ai.generate_image_url(
-        f"{appearance}, {suspect.get('personality', '')}",
-        case.get("theme", "victorian"),
-        mode="portrait",
-    )
     caption = (
         f"👤 *INTERROGATION ROOM: {suspect['name']}*\n"
         f"🎭 *Role:* {suspect.get('role')}\n"
         f"👁️ *Appearance:* {suspect.get('appearance')}\n\n"
         f"💬 Type your questions in chat. Confront them with evidence you have found."
     )
-    await send_photo_or_text(call.message.chat.id, portrait_url, caption, back_kb())
+    portrait = await gfx.get_portrait_bytes(case, suspect)
+    if portrait:
+        await send_image(call.message.chat.id, portrait, caption, back_kb())
+    else:
+        await send_text(call.message.chat.id, caption, back_kb())
 
 
 # ---------- travel ----------
@@ -459,18 +459,23 @@ async def show_notebook(event: types.CallbackQuery | types.Message):
         await no_case(chat_id)
         return
 
-    clues_list = "\n".join(f"• {c['text']}" for c in case.get("found_clues", [])) or "_No documented clues yet._"
-    suspects_list = "\n".join(f"👤 {s['name']} ({s['role']})" for s in case.get("suspects", []))
+    suspects_list = ", ".join(f"{s['name']} ({s['role']})" for s in case.get("suspects", []))
     caption = (
-        f"📌 *INVESTIGATION WALL: {case['title']}*\n"
-        f"📅 *Incident Time:* {case.get('incident_date')}\n\n"
-        f"👥 *Suspects Pinned to the Wall:*\n{suspects_list}\n\n"
-        f"🧶 *Evidence Connected by Red String:*\n{clues_list}"
+        f"📌 *INVESTIGATION WALL*\n"
+        f"🧶 Evidence pinned: `{len(case.get('found_clues', []))}`\n"
+        f"👥 Suspects: {suspects_list}"
     )
-    suspect_names = ", ".join(s["name"] for s in case.get("suspects", []))
-    board_url = ai.generate_image_url(f"suspects: {suspect_names}",
-                                      case.get("theme", "victorian"), mode="evidence_board")
-    await send_photo_or_text(chat_id, board_url, caption, back_kb())
+    try:
+        wall = await gfx.build_wall(case)
+    except Exception as e:
+        print(f"⚠️ Wall render failed: {e}", flush=True)
+        wall = None
+
+    if wall:
+        await send_image(chat_id, wall, caption, back_kb())
+    else:
+        clues = "\n".join(f"• {c['text']}" for c in case.get("found_clues", [])) or "_No documented clues yet._"
+        await send_text(chat_id, f"{caption}\n\n{clues}", back_kb())
 
 
 # ---------- hint ----------
@@ -546,8 +551,7 @@ async def evaluate_accusation(call: types.CallbackQuery):
     solution = case.get("solution", {})
     is_correct = solution.get("culprit_id") == suspect_id
     summary = solution.get("summary", "The investigation has concluded.")
-    accused = next((s for s in case.get("suspects", []) if s["id"] == suspect_id), {})
-    accused_name = accused.get("name", "the suspect")
+    accused = next((s for s in case.get("suspects", []) if s["id"] == suspect_id), None)
 
     await db.update_user_record(call.from_user.id, set_fields={"current_case_id": None})
     clear_user_state(call.from_user.id)
@@ -555,24 +559,14 @@ async def evaluate_accusation(call: types.CallbackQuery):
     if is_correct:
         await db.update_user_record(call.from_user.id,
                                     inc_fields={"rank.xp": 75, "deduction_points": 3, "stats.solved": 1})
-        headline = (case.get("newspaper_headline") or "MURDERER BROUGHT TO JUSTICE").upper()
-        result_title = "🏆 *CASE CRACKED! MASTER DEDUCTION!*"
+        await send_text(chat_id, f"🏆 *CASE CRACKED! MASTER DEDUCTION!*\n\n_{summary}_")
+        await send_newspaper(chat_id, case, "solved", lang)
     else:
         await db.update_user_record(call.from_user.id, inc_fields={"stats.failed": 1})
-        headline = f"WRONGFUL ARREST: {accused_name.upper()} — THE REAL KILLER ESCAPES"
-        result_title = "❌ *WRONGFUL ARREST! CASE COLD.*"
-
-    await send_text(chat_id, f"{result_title}\n\n_{summary}_")
-
-    article = await ai.generate_newspaper_article(case, is_correct, accused_name, lang)
-    caption = (
-        f"🗞️ *THE DAILY CALL — SPECIAL INQUEST EDITION*\n\n"
-        f"📰 *{headline}*\n\n"
-        f"{article or summary}\n\n"
-        f"⚖️ *File closed.* Send /start for your next mystery!"
-    )
-    newspaper_url = ai.generate_image_url(headline, case.get("theme", "victorian"), mode="newspaper")
-    await send_photo_or_text(chat_id, newspaper_url, caption)
+        await send_text(chat_id,
+                        "❌ *WRONGFUL ARREST! CASE COLD.*\n\n"
+                        "The real killer is still at large. Check the Investigation Wall, then /start to try again.")
+        await send_newspaper(chat_id, case, "wrong", lang, accused=accused)
 
 
 # ---------- owner diagnostics ----------
@@ -585,7 +579,7 @@ async def cmd_test_api(message: types.Message):
 
     status = await message.answer("🔍 Running diagnostics on Groq, Neon DB and the image CDN...")
     diag = await ai.run_diagnostics(db.db_available)
-    img_ok = await fetch_image_bytes(ai.generate_image_url("test scene", mode="scene")) is not None
+    img_ok = (await gfx.fetch_image_bytes(ai.generate_image_url("test scene", mode="scene"))) is not None
 
     groq = diag["groq"]
     neon_ok = diag["neon"]["ok"]
@@ -633,6 +627,14 @@ async def sandbox_message_handler(message: types.Message):
             known = [c["text"] for c in case.get("found_clues", [])]
             await bot.send_chat_action(chat_id, "typing")
             response = await ai.interrogate_suspect_ai(case, suspect, message.text, lang, log, known)
+            if response is None:
+                await send_text(
+                    chat_id,
+                    f"🗣️ *{suspect['name']}* hesitates and says nothing for a moment.\n"
+                    f"_(The reply didn't come through. Ask again.)_",
+                    back_kb(),
+                )
+                return
             log.append({"q": message.text, "a": response})
             del log[:-10]
             await send_text(chat_id, f"🗣️ *{suspect['name']}:*\n{response}", back_kb())
