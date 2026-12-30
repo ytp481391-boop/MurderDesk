@@ -214,7 +214,20 @@ async def update_user_record(user_id: int, set_fields: dict = None,
                             )
                     for key, delta in (inc_fields or {}).items():
                         col = INC_COLUMNS.get(key)
-                        if col and delta:
+                        if not col or not delta:
+                            continue
+                        if col == "rank_xp":
+                            new_xp = await conn.fetchval(
+                                "UPDATE users SET rank_xp = rank_xp + $1 WHERE user_id = $2 RETURNING rank_xp",
+                                delta, user_id,
+                            )
+                            if new_xp is not None:
+                                rank = rank_for_xp(new_xp)
+                                await conn.execute(
+                                    "UPDATE users SET rank_level = $1, rank_title = $2 WHERE user_id = $3",
+                                    rank["level"], rank["title"], user_id,
+                                )
+                        else:
                             await conn.execute(
                                 f"UPDATE users SET {col} = {col} + $1 WHERE user_id = $2", delta, user_id
                             )
