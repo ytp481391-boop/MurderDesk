@@ -2,7 +2,6 @@ import os
 import re
 import uuid
 import asyncio
-
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
@@ -13,13 +12,12 @@ import database as db
 import ai_engine as ai
 import graphics as gfx
 
-
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is not set")
 
 OWNER_ID = int(os.getenv("OWNER_ID", "8616399296"))
-NEWSPAPER_MASTHEAD = "The Daily Call"
+NEWSPAPER_MASTHEAD = "The Daily Call"   # used only as a text fallback; pictures use the theme's masthead
 PORTRAIT_CACHE_LIMIT = 100
 SCENE_CACHE_LIMIT = 100
 
@@ -138,11 +136,16 @@ def locate_clue(case: dict, action: str, current_loc: dict):
 
 
 async def reveal_clue(case: dict, loc: dict, idx: int) -> str:
-    finding = loc["clues"][idx]["finding"]
+    clue = loc["clues"][idx]
+    finding = clue["finding"]
     text = md_safe(finding)
     if any(c.get("text") == finding for c in case.get("found_clues", [])):
         return f"📎 *Already documented:*\n{text}"
-    case.setdefault("found_clues", []).append({"loc_id": loc["id"], "text": finding})
+    case.setdefault("found_clues", []).append({
+        "loc_id": loc["id"],
+        "text": finding,
+        "suspect_id": clue.get("suspect_id", ""),
+    })
     await db.save_case(case)
     return f"🔎 *New evidence logged:*\n{text}"
 
@@ -237,18 +240,36 @@ async def send_newspaper(chat_id: int, case: dict, outcome: str, lang: str, accu
     article = await ai.generate_newspaper_article(case, outcome, accused_name, lang)
     headline, subheadline = _newspaper_copy(case, outcome, accused_name)
     body = article or "Further details are withheld pending enquiries."
+
+    # Use the accused's portrait only if it is already cached. Newspapers never trigger a new image request.
+    portrait = portrait_cache.get((case.get("_id"), accused.get("id"))) if accused else None
+    if portrait and accused_name:
+        caption = f"PICTURED: {accused_name.upper()}"
+    elif accused_name:
+        caption = "ARTIST'S IMPRESSION"
+    else:
+        caption = "FILE PHOTO"
+
     try:
         img = await asyncio.to_thread(
-            gfx.build_newspaper, NEWSPAPER_MASTHEAD, headline, subheadline, body,
-            case.get("incident_date", ""),
+            gfx.build_newspaper,
+            masthead=None,
+            headline=headline,
+            subheadline=subheadline,
+            body=body,
+            dateline=case.get("incident_date", ""),
+            theme=case.get("theme", "victorian"),
+            portrait=portrait,
+            photo_caption=caption,
         )
     except Exception as e:
         print(f"⚠️ Newspaper render failed: {e}", flush=True)
         img = None
+
     if img:
-        await send_image(chat_id, img, "🗞️ *The Daily Call* — special edition")
+        await send_image(chat_id, img, "🗞️ *Special edition*")
     else:
-        await send_text(chat_id, f"🗞️ *THE DAILY CALL*\n\n*{md_safe(headline)}*\n\n{md_safe(body)}")
+        await send_text(chat_id, f"🗞️ *{md_safe(NEWSPAPER_MASTHEAD).upper()}*\n\n*{md_safe(headline)}*\n\n{md_safe(body)}")
 
 
 async def close_active_case(tg_user: types.User, chat_id: int):
@@ -279,6 +300,7 @@ async def render_scene(chat_id: int, case: dict, lang: str):
         f"🔍 *Documented Findings:* `{found}/{len(clues)}`\n\n"
         f"💬 Type any action (e.g. _check the safe_) to investigate this room."
     )
+
     rows = []
     clue_buttons = [(f"🔎 {c['target']}"[:60], f"inspect_{idx}") for idx, c in enumerate(clues)]
     for i in range(0, len(clue_buttons), 2):
@@ -393,6 +415,7 @@ async def start_case(call: types.CallbackQuery):
     user = await get_user(call.from_user)
     lang = user.get("language", "en")
     chat_id = call.message.chat.id
+
     loading = await send_text(chat_id, "⏳ *Constructing crime scene, autopsy reports & forensic timelines...*")
     try:
         dossier = await ai.generate_fictional_case(theme, lang)
@@ -409,10 +432,12 @@ async def start_case(call: types.CallbackQuery):
                                     set_fields={"current_case_id": case_id},
                                     add_played_case=case_id)
         clear_user_state(call.from_user.id)
+
         try:
             await loading.delete()
         except TelegramBadRequest:
             pass
+
         intro = (
             f"🚨 *CASE BRIEFING: {md_safe(dossier.get('title'))}*\n\n"
             f"📅 *Incident Time:* {md_safe(dossier.get('incident_date'))}\n"
@@ -549,12 +574,15 @@ async def show_notebook(event: types.CallbackQuery | types.Message):
         return
 
     suspects = case.get("suspects", [])
-    clue_texts = [c["text"] for c in case.get("found_clues", []) if c.get("text")]
-    wall_suspects = [{"name": s["name"], "role": s.get("role", "")} for s in suspects]
+    found = [c for c in case.get("found_clues", []) if c.get("text")]
+    clue_entries = [{"text": c["text"], "suspect_id": c.get("suspect_id", "")} for c in found]
+    wall_suspects = [
+        {"id": s["id"], "name": s["name"], "role": s.get("role", "")} for s in suspects
+    ]
     suspects_list = ", ".join(md_safe(f"{s['name']} ({s.get('role', '')})") for s in suspects)
     caption = (
         f"📌 *INVESTIGATION WALL*\n"
-        f"🧶 Evidence pinned: `{len(clue_texts)}`\n"
+        f"🧶 Evidence pinned: `{len(found)}`\n"
         f"👥 Suspects: {suspects_list}"
     )
 
@@ -565,7 +593,7 @@ async def show_notebook(event: types.CallbackQuery | types.Message):
             gfx.build_investigation_wall,
             case.get("title", "Unsolved Case"),
             wall_suspects,
-            clue_texts,
+            clue_entries,
             portraits,
         )
     except Exception as e:
@@ -575,7 +603,7 @@ async def show_notebook(event: types.CallbackQuery | types.Message):
     if wall:
         await send_image(chat_id, wall, caption, back_kb())
     else:
-        clues = "\n".join(f"• {md_safe(t)}" for t in clue_texts) or "_No documented clues yet._"
+        clues = "\n".join(f"• {md_safe(c['text'])}" for c in found) or "_No documented clues yet._"
         await send_text(chat_id, f"{caption}\n\n{clues}", back_kb())
 
 
@@ -647,7 +675,6 @@ async def evaluate_accusation(call: types.CallbackQuery):
     if not case:
         await no_case(chat_id)
         return
-
     accused = next((s for s in case.get("suspects", []) if s["id"] == suspect_id), None)
     if not accused:
         return
@@ -686,7 +713,6 @@ async def cmd_test_api(message: types.Message):
 
     status = await message.answer("🔍 Running diagnostics on Groq, Neon DB, the image CDN and Pillow...")
     diag = await ai.run_diagnostics(db.db_available)
-
     img_ok, img_reason = await gfx.check_image_service(ai.generate_image_url("test scene", mode="scene"))
 
     try:
@@ -707,6 +733,7 @@ async def cmd_test_api(message: types.Message):
     else:
         img_icon = "🔴"
     pillow_icon = "🟢" if pillow_ok else "🔴"
+
     neon_text = "CONNECTED" if neon_ok else "IN-MEMORY FALLBACK"
     img_text = "OK" if img_ok else f"{img_reason} (the game sends text instead)"
     pillow_text = "OK" if pillow_ok else "FAILED (wall and newspaper will fall back to text)"
@@ -732,7 +759,6 @@ async def cmd_test_api(message: types.Message):
 async def sandbox_message_handler(message: types.Message):
     if not message.text or message.text.startswith("/"):
         return
-
     user, case = await load_context(message.from_user)
     chat_id = message.chat.id
     if not case:
