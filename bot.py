@@ -1,6 +1,7 @@
 import os
 import uuid
 import asyncio
+from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
@@ -319,8 +320,24 @@ async def freeform_chat(message: types.Message):
     response = await ai.npc_dialogue_response(case, target_npc, message.text, lang)
     await message.answer(f"🗣️ *{target_npc}:*\n{response}", parse_mode="Markdown")
 
+# --- HEARTBEAT WEB SERVER FOR FREE CLOUD HOSTS ---
+async def handle_ping(request):
+    return web.Response(text="Detective Bot is Online & Running!")
+
 async def main():
     print("🚀 Detective Bot is starting up...")
+    
+    # Start web server for cloud host health checks
+    app = web.Application()
+    app.router.add_get("/", handle_ping)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.getenv("PORT", 8080))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    print(f"🌐 Heartbeat server listening on port {port}")
+
+    # Start Telegram polling
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
